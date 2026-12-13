@@ -1118,6 +1118,15 @@ impl<'a> ReferenceResolver<'a> {
             return self.try_exact_name_match(uref);
         }
 
+        // ABAP explicit class calls must resolve to that class. A same-named
+        // method on a different class is not a suitable fallback.
+        if uref.reference_kind == EdgeKind::Calls
+            && lang_from_path(&uref.file_path) == "abap"
+            && uref.reference_name.contains("::")
+        {
+            return self.try_qualified_match(uref);
+        }
+
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
         // `Type::method`, `Self::method`, C++ `Class::method`, PHP `A::b`).
         if uref.reference_name.contains("::") {
@@ -3538,6 +3547,9 @@ fn kind_compatible(uref: &UnresolvedRef, target_kind: &NodeKind) -> bool {
         // as a `Module` because an instantiation targets it (#344).
         EdgeKind::Implements if lang_from_path(&uref.file_path) == "vhdl" => {
             matches!(target_kind, NodeKind::Module)
+        }
+        EdgeKind::Implements if lang_from_path(&uref.file_path) == "abap" => {
+            matches!(target_kind, NodeKind::Interface)
         }
         // A VHDL `use` clause names a package. The package body is indexed as
         // an `Impl` with the same name; left permissive, `Uses` would tie
