@@ -122,3 +122,99 @@ async fn calls_from_enum_methods_resolve() {
         ]
     );
 }
+
+const OPERATION_SRC: &str = r#"package probe;
+
+class Log {
+    static void plus() {}
+    static void times() {}
+}
+
+enum Operation {
+    PLUS {
+        @Override
+        int apply(int a, int b) { Log.plus(); return a + b; }
+    },
+    TIMES {
+        @Override
+        int apply(int a, int b) { Log.times(); return a * b; }
+    };
+
+    abstract int apply(int a, int b);
+}
+"#;
+
+#[test]
+fn members_of_an_enum_constant_body_belong_to_the_constant() {
+    let result = JavaExtractor.extract("src/probe/Operation.java", OPERATION_SRC);
+    for constant in ["PLUS", "TIMES"] {
+        let variant = result
+            .nodes
+            .iter()
+            .find(|node| {
+                node.kind == NodeKind::EnumVariant
+                    && node
+                        .qualified_name
+                        .ends_with(&format!("::Operation::{constant}"))
+            })
+            .unwrap_or_else(|| panic!("constant {constant} not found"));
+        let method = result
+            .nodes
+            .iter()
+            .find(|node| {
+                node.kind == NodeKind::Method
+                    && node
+                        .qualified_name
+                        .ends_with(&format!("::Operation::{constant}::apply"))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{constant}::apply not found in {:?}",
+                    result
+                        .nodes
+                        .iter()
+                        .map(|node| (&node.kind, &node.qualified_name))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(result
+            .edges
+            .iter()
+            .any(|edge| edge.kind == EdgeKind::Contains
+                && edge.source == variant.id
+                && edge.target == method.id));
+    }
+    let ids: std::collections::HashSet<_> = result.nodes.iter().map(|node| &node.id).collect();
+    assert_eq!(ids.len(), result.nodes.len(), "node ids collide");
+}
+
+#[tokio::test]
+async fn calls_from_an_enum_constant_body_resolve() {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("src/probe/Operation.java");
+    fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+    fs::write(&path, OPERATION_SRC).expect("write fixture");
+    let ts = TokenSave::init(dir.path()).await.expect("init");
+    ts.sync().await.expect("sync");
+
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    for (target, caller) in [("plus", "PLUS"), ("times", "TIMES")] {
+        let target = nodes
+            .iter()
+            .find(|node| node.qualified_name.ends_with(&format!("::Log::{target}")))
+            .expect("Log method");
+        let callers: Vec<String> = ts
+            .get_callers(&target.id, 1)
+            .await
+            .expect("callers")
+            .into_iter()
+            .map(|(node, _)| node.qualified_name)
+            .collect();
+        assert_eq!(
+            callers,
+            vec![format!(
+                "src/probe/Operation.java::Operation::{caller}::apply"
+            )]
+        );
+    }
+}

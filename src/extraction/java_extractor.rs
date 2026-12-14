@@ -729,7 +729,7 @@ impl JavaExtractor {
         let graph_node = Node {
             id: id.clone(),
             kind: NodeKind::EnumVariant,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -762,10 +762,18 @@ impl JavaExtractor {
         if let Some(parent_id) = state.parent_node_id() {
             state.edges.push(Edge {
                 source: parent_id.to_string(),
-                target: id,
+                target: id.clone(),
                 kind: EdgeKind::Contains,
                 line: Some(start_line),
                 resolved_by: None,
+            });
+        }
+
+        // A constant with a body (`A { void m() {} }`) is an anonymous
+        // subclass of the enum; its members belong to the constant.
+        if let Some(body) = node.child_by_field_name("body") {
+            Self::with_body_class_identity(state, node, "<constant>", |state| {
+                Self::visit_class_body(state, name, id, Some(body));
             });
         }
     }
