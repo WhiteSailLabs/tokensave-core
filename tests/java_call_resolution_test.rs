@@ -831,3 +831,137 @@ async fn java_field_type_survives_long_annotations_and_initializers() {
         vec![find_method(&nodes, "::User::run").qualified_name.clone()]
     );
 }
+
+#[tokio::test]
+async fn java_field_resolution_preserves_each_declarators_array_rank() {
+    let (_dir, ts) = index_files(&[
+        (
+            "src/probe/Base.java",
+            r#"package probe;
+class Repo {
+    Repo(String label, int id) {}
+    public Repo clone() { return this; }
+}
+class Base {
+    protected Repo first[] = { new Repo("one", 1) }, single = new Repo("two", 2),
+        last[][] = {{ new Repo("three", 3) }};
+    Object directArray() { return this.last.clone(); }
+    Object bareArray() { return first.clone(); }
+    Object directScalar() { return this.single.clone(); }
+}
+"#,
+        ),
+        (
+            "src/probe/User.java",
+            r#"package probe;
+class User extends Base {
+    Object firstArray() { return first.clone(); }
+    Object lastArray() { return last.clone(); }
+    Object inheritedScalar() { return single.clone(); }
+}
+"#,
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let target = find_method(&nodes, "::Repo::clone");
+    let expected = vec![
+        find_method(&nodes, "::Base::directScalar")
+            .qualified_name
+            .clone(),
+        find_method(&nodes, "::User::inheritedScalar")
+            .qualified_name
+            .clone(),
+    ];
+    assert_eq!(caller_qualified_names(&ts, target).await, expected);
+
+    // Simulate an index that still carries an earlier resolver's false edge.
+    let stale_caller = find_method(&nodes, "::User::lastArray");
+    ts.db()
+        .insert_edges(&[Edge {
+            source: stale_caller.id.clone(),
+            target: target.id.clone(),
+            kind: EdgeKind::Calls,
+            line: Some(stale_caller.start_line),
+            resolved_by: Some(tokensave_core::types::ResolvedBy::QualifiedMatch),
+        }])
+        .await
+        .expect("insert legacy edge");
+    ts.db()
+        .conn()
+        .execute(
+            "UPDATE metadata SET key = 'java_call_evidence_v2' WHERE key = 'java_call_evidence_v3'",
+            (),
+        )
+        .await
+        .expect("restore the legacy marker");
+    assert_eq!(caller_qualified_names(&ts, target).await.len(), 3);
+    ts.sync().await.expect("upgrade through ordinary sync");
+    assert_eq!(caller_qualified_names(&ts, target).await, expected);
+}
+
+#[tokio::test]
+async fn java_string_literal_distinguishes_project_string_from_java_lang() {
+    let (_dir, ts) = index_files(&[
+        (
+            "src/model/String.java",
+            "package model; public class String {}",
+        ),
+        (
+            "src/model/Overloads.java",
+            r#"package model;
+public class Overloads {
+    public void pick(String value) {}
+    public void pick(Object value) {}
+    public void exact(String value) {}
+    public void exact(java.lang.String value) {}
+    public void jdkOrObject(java.lang.String value) {}
+    public void jdkOrObject(Object value) {}
+    public void literal() { this.pick("text"); }
+}
+"#,
+        ),
+        (
+            "src/client/Calls.java",
+            r#"package client;
+import model.Overloads;
+import model.String;
+class Calls {
+    void imported(Overloads overloads, String value) { overloads.pick(value); }
+    void literal(Overloads overloads) { overloads.exact("text"); }
+    void upcast(Overloads overloads, String value) { overloads.jdkOrObject(value); }
+}
+"#,
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    for (name, signature, caller) in [
+        (
+            "pick",
+            "public void pick(String value)",
+            "::Calls::imported",
+        ),
+        (
+            "pick",
+            "public void pick(Object value)",
+            "::Overloads::literal",
+        ),
+        (
+            "exact",
+            "public void exact(java.lang.String value)",
+            "::Calls::literal",
+        ),
+        (
+            "jdkOrObject",
+            "public void jdkOrObject(Object value)",
+            "::Calls::upcast",
+        ),
+    ] {
+        let target = find_overload(&nodes, &format!("::Overloads::{name}"), signature);
+        assert_eq!(
+            caller_qualified_names(&ts, target).await,
+            vec![find_method(&nodes, caller).qualified_name.clone()],
+        );
+    }
+}

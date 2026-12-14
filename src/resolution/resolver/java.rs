@@ -1,9 +1,6 @@
 //! Resolve Java calls using their receiver, hierarchy and argument evidence.
 
-use std::cell::RefCell;
 use std::sync::OnceLock;
-
-use tree_sitter::{Node as SyntaxNode, Parser};
 
 use super::{
     lang_from_path, qualified_name_without_file_prefix, simple_ref_name, HashMap, HashSet,
@@ -11,7 +8,10 @@ use super::{
 use super::{
     Node, NodeKind, ReferenceResolver, ResolvedBy, ResolvedRef, UnresolvedRef, Visibility,
 };
-use crate::extraction::java_calls::{spelling, type_name, Invocation, Receiver};
+use crate::extraction::java_calls::{
+    field_declaration, has_modifier, parse_declaration, spelling, type_name, with_dimensions,
+    FieldDeclaration, Invocation, Receiver,
+};
 
 #[derive(Default)]
 pub(super) struct JavaIndex<'a> {
@@ -19,7 +19,7 @@ pub(super) struct JavaIndex<'a> {
     imports: HashMap<&'a str, Vec<&'a Node>>,
     types: HashMap<&'a str, OnceLock<Hierarchy>>,
     methods: HashMap<&'a str, OnceLock<Option<Method>>>,
-    fields: HashMap<&'a str, OnceLock<Option<Field>>>,
+    fields: HashMap<&'a str, OnceLock<Option<FieldDeclaration>>>,
 }
 
 #[derive(Default)]
@@ -29,55 +29,26 @@ struct Hierarchy {
 }
 
 struct Method {
-    parameters: Vec<String>,
+    parameters: Vec<CallType>,
     variadic: bool,
     is_static: bool,
     is_private: bool,
     returns: Option<String>,
 }
 
-struct Field {
-    ty: String,
-    is_private: bool,
+struct CallType {
+    name: String,
+    indexed: bool,
 }
 
-thread_local! {
-    // `None` if the grammar cannot be loaded: declarations then parse to
-    // nothing and Java calls stay unresolved.
-    static PARSER: RefCell<Option<Parser>> = RefCell::new({
-        let mut parser = Parser::new();
-        parser
-            .set_language(&crate::extraction::ts_provider::language("java"))
-            .ok()
-            .map(|()| parser)
-    });
-}
-
-fn parse_declaration<T>(
-    source: &str,
-    inspect: impl FnOnce(SyntaxNode<'_>) -> Option<T>,
-) -> Option<T> {
-    let tree = PARSER.with_borrow_mut(|parser| parser.as_mut()?.parse(source, None))?;
-    inspect(tree.root_node().named_child(0)?)
-}
-
-fn has_modifier(declaration: SyntaxNode<'_>, name: &str) -> bool {
-    let mut cursor = declaration.walk();
-    let found = declaration
-        .named_children(&mut cursor)
-        .filter(|child| child.kind() == "modifiers")
-        .any(|modifiers| {
-            let mut cursor = modifiers.walk();
-            let found = modifiers
-                .children(&mut cursor)
-                .any(|modifier| modifier.kind() == name);
-            found
-        });
-    found
+impl CallType {
+    fn is_known_reference(&self) -> bool {
+        self.indexed || self.name.contains('.') || self.name.ends_with("[]")
+    }
 }
 
 impl Method {
-    fn parse(node: &Node) -> Option<Self> {
+    fn parse(node: &Node, resolve_type: impl Fn(&str) -> CallType) -> Option<Self> {
         let source = format!("class Holder {{ {}; }}", node.signature.as_deref()?);
         parse_declaration(&source, |class| {
             let body = class.child_by_field_name("body")?;
@@ -109,74 +80,36 @@ impl Method {
                     "receiver_parameter" | "line_comment" | "block_comment" => continue,
                     _ => return None,
                 };
-                let mut ty = type_name(ty, source.as_bytes())?;
-                if let Some(dimensions) = parameter.child_by_field_name("dimensions") {
-                    ty.push_str(
-                        &"[]".repeat(
-                            dimensions
-                                .utf8_text(source.as_bytes())
-                                .ok()?
-                                .matches('[')
-                                .count(),
-                        ),
-                    );
-                }
-                result.parameters.push(ty);
+                let ty = with_dimensions(type_name(ty, source.as_bytes())?, parameter);
+                result.parameters.push(resolve_type(&ty));
             }
             Some(result)
         })
     }
 
-    fn applicability(&self, arguments: &[Option<String>]) -> Option<(bool, bool)> {
+    fn applicability(&self, arguments: &[Option<CallType>]) -> Option<(bool, bool)> {
         let fixed = self.parameters.len() - usize::from(self.variadic);
         if arguments.len() < fixed || (!self.variadic && arguments.len() != fixed) {
             return None;
         }
         let mut exact = true;
         for (argument, parameter) in arguments[..fixed].iter().zip(&self.parameters) {
-            exact &= compatible(argument.as_deref(), parameter)?;
+            exact &= compatible(argument.as_ref(), parameter)?;
         }
         if !self.variadic {
             return Some((true, exact));
         }
         let element = &self.parameters[fixed];
         if let [argument] = &arguments[fixed..] {
-            let array = format!("{element}[]");
-            if argument
-                .as_deref()
-                .is_some_and(|argument| same_type(argument, &array))
-            {
+            let array = format!("{}[]", element.name);
+            if argument.as_ref().is_some_and(|ty| ty.name == array) {
                 return Some((true, exact));
             }
         }
         for argument in &arguments[fixed..] {
-            exact &= compatible(argument.as_deref(), element)?;
+            exact &= compatible(argument.as_ref(), element)?;
         }
         Some((false, exact))
-    }
-}
-
-impl Field {
-    /// Parses the declared type of a field from its declaration, which the
-    /// resolution load cuts before the initializer. Every declarator of one
-    /// declaration shares its type, so the first one is enough.
-    fn parse(node: &Node) -> Option<Self> {
-        let source = format!("class Holder {{ {};\n}}", node.signature.as_deref()?);
-        parse_declaration(&source, |class| {
-            let body = class.child_by_field_name("body")?;
-            let mut cursor = body.walk();
-            let field = body
-                .named_children(&mut cursor)
-                .find(|child| child.kind() == "field_declaration")?;
-            let ty = field.child_by_field_name("type")?;
-            if ty.has_error() {
-                return None;
-            }
-            Some(Self {
-                ty: type_name(ty, source.as_bytes())?,
-                is_private: has_modifier(field, "private"),
-            })
-        })
     }
 }
 
@@ -249,22 +182,23 @@ impl<'a> JavaIndex<'a> {
         )
     }
 
-    fn method(&self, node: &Node) -> Option<&Method> {
-        self.methods
-            .get(node.id.as_str())?
-            .get_or_init(|| Method::parse(node))
-            .as_ref()
-    }
-
-    fn field(&self, node: &Node) -> Option<&Field> {
+    fn field(&self, node: &Node) -> Option<&FieldDeclaration> {
         self.fields
             .get(node.id.as_str())?
-            .get_or_init(|| Field::parse(node))
+            .get_or_init(|| field_declaration(node.signature.as_deref()?, &node.name))
             .as_ref()
     }
 }
 
 impl<'a> ReferenceResolver<'a> {
+    fn java_method(&self, node: &Node) -> Option<&Method> {
+        self.java
+            .methods
+            .get(node.id.as_str())?
+            .get_or_init(|| Method::parse(node, |ty| self.java_call_type(node, ty)))
+            .as_ref()
+    }
+
     pub(super) fn resolve_java_call(&self, reference: &UnresolvedRef) -> Option<ResolvedRef> {
         let raw = &reference.reference_name;
         let name = simple_ref_name(raw);
@@ -349,7 +283,11 @@ impl<'a> ReferenceResolver<'a> {
         None
     }
 
-    fn java_member_field(&self, scope: &'a Node, named: &[&'a Node]) -> Option<(&'a Node, &Field)> {
+    fn java_member_field(
+        &self,
+        scope: &'a Node,
+        named: &[&'a Node],
+    ) -> Option<(&'a Node, &FieldDeclaration)> {
         let mut visited = HashSet::new();
         let mut pending = vec![scope];
         while let Some(owner) = pending.pop() {
@@ -481,6 +419,59 @@ impl<'a> ReferenceResolver<'a> {
         }))
     }
 
+    fn java_call_type(&self, context: &Node, spelling: &str) -> CallType {
+        let base = spelling.trim_end_matches("[]");
+        let dimensions = &spelling[base.len()..];
+        let declaration = self.java_type(context, base);
+        let name = if let Some(node) = declaration {
+            let package = self.java.package(&node.file_path);
+            let name = qualified_name_without_file_prefix(node).replace("::", ".");
+            if package.is_empty() {
+                name
+            } else {
+                format!("{package}.{name}")
+            }
+        } else {
+            let (head, suffix) = base.split_once('.').unwrap_or((base, ""));
+            let import = unique(
+                self.java
+                    .imports
+                    .get(context.file_path.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(|node| node.name.as_str())
+                    .filter(|name| name.rsplit('.').next() == Some(head)),
+            );
+            match import {
+                Some(import) if suffix.is_empty() => import.to_string(),
+                Some(import) => format!("{import}.{suffix}"),
+                None if matches!(
+                    base,
+                    "String"
+                        | "Object"
+                        | "CharSequence"
+                        | "Comparable"
+                        | "Byte"
+                        | "Short"
+                        | "Character"
+                        | "Integer"
+                        | "Long"
+                        | "Float"
+                        | "Double"
+                        | "Boolean"
+                ) =>
+                {
+                    format!("java.lang.{base}")
+                }
+                None => base.to_string(),
+            }
+        };
+        CallType {
+            name: format!("{name}{dimensions}"),
+            indexed: declaration.is_some(),
+        }
+    }
+
     fn java_superclass(&self, owner: &Node) -> Option<&'a Node> {
         let superclass = self.java.hierarchy(owner)?.superclass.as_deref()?;
         self.java_type(owner, superclass)
@@ -549,7 +540,7 @@ impl<'a> ReferenceResolver<'a> {
             }
             Receiver::Result(invocation, method) => {
                 let target = self.java_invocation_target(owner, method, invocation)?;
-                let returns = self.java.method(target)?.returns.as_deref()?;
+                let returns = self.java_method(target)?.returns.as_deref()?;
                 (self.java_type(target, returns)?, false)
             }
         };
@@ -565,6 +556,11 @@ impl<'a> ReferenceResolver<'a> {
         static_only: bool,
     ) -> Option<&'a Node> {
         let named = self.name_cache.get(name)?;
+        let arguments = arguments.map(|args| {
+            args.iter()
+                .map(|arg| arg.as_deref().map(|ty| self.java_call_type(caller, ty)))
+                .collect::<Vec<_>>()
+        });
         let mut visited = HashSet::new();
         let mut signatures = HashSet::new();
         let mut candidates = Vec::new();
@@ -585,7 +581,7 @@ impl<'a> ReferenceResolver<'a> {
                         .as_deref()
                         .is_none_or(|parent| parent == owner.id)
             }) {
-                let Some(method) = self.java.method(node) else {
+                let Some(method) = self.java_method(node) else {
                     continue;
                 };
                 if (static_only && !method.is_static)
@@ -597,12 +593,14 @@ impl<'a> ReferenceResolver<'a> {
                 {
                     continue;
                 }
-                let Some(rank) =
-                    arguments.map_or(Some((false, false)), |args| method.applicability(args))
+                let Some(rank) = arguments
+                    .as_deref()
+                    .map_or(Some((false, false)), |args| method.applicability(args))
                 else {
                     continue;
                 };
-                let mut signature = method.parameters.clone();
+                let mut signature: Vec<_> =
+                    method.parameters.iter().map(|ty| ty.name.clone()).collect();
                 if method.variadic {
                     signature.last_mut()?.push_str("[]");
                 }
@@ -648,21 +646,37 @@ fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     values.next().is_none().then_some(value)
 }
 
-fn same_type(left: &str, right: &str) -> bool {
-    left == right
-        || left.strip_prefix("java.lang.") == Some(right)
-        || right.strip_prefix("java.lang.") == Some(left)
-}
-
 // Unknown reference conversions remain possible. They cannot select an
 // overload over an exact match, nor break a tie between possible candidates.
-fn compatible(argument: Option<&str>, parameter: &str) -> Option<bool> {
+fn compatible(argument: Option<&CallType>, parameter: &CallType) -> Option<bool> {
+    const STRING: &str = "java.lang.String";
+
     let Some(argument) = argument else {
         return Some(false);
     };
-    if same_type(argument, parameter) {
+    let parameter_name = parameter.name.as_str();
+    if argument.name == parameter_name {
         return Some(true);
     }
+    // String is final and cannot implement an arbitrary project interface.
+    if parameter_name == STRING && argument.is_known_reference() {
+        return None;
+    }
+    if argument.name == STRING
+        && parameter.is_known_reference()
+        && !matches!(
+            parameter_name,
+            "java.lang.Object"
+                | "java.lang.CharSequence"
+                | "java.lang.Comparable"
+                | "java.io.Serializable"
+                | "java.lang.constant.Constable"
+                | "java.lang.constant.ConstantDesc"
+        )
+    {
+        return None;
+    }
+    let argument = argument.name.as_str();
     let numeric: &[&str] = match argument {
         "byte" => &["short", "int", "long", "float", "double"],
         "short" | "char" => &["int", "long", "float", "double"],
@@ -671,7 +685,7 @@ fn compatible(argument: Option<&str>, parameter: &str) -> Option<bool> {
         "float" => &["double"],
         _ => &[],
     };
-    let boxed = match parameter.strip_prefix("java.lang.").unwrap_or(parameter) {
+    let boxed = match parameter_name.strip_prefix("java.lang.").unwrap_or("") {
         "Byte" => "byte",
         "Short" => "short",
         "Character" => "char",
@@ -682,18 +696,16 @@ fn compatible(argument: Option<&str>, parameter: &str) -> Option<bool> {
         "Boolean" => "boolean",
         _ => "",
     };
-    if is_primitive(parameter) {
-        return (numeric.contains(&parameter)
-            || !is_primitive(argument)
-                && !same_type(argument, "String")
-                && !argument.ends_with("[]"))
+    if is_primitive(parameter_name) {
+        return (numeric.contains(&parameter_name)
+            || !is_primitive(argument) && argument != STRING && !argument.ends_with("[]"))
         .then_some(false);
     }
     if is_primitive(argument) {
         if !boxed.is_empty() {
             return (argument == boxed).then_some(false);
         }
-        if same_type(parameter, "String") || parameter.ends_with("[]") {
+        if parameter_name == STRING || parameter_name.ends_with("[]") {
             return None;
         }
     }

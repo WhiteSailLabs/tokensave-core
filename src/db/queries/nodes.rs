@@ -1073,8 +1073,7 @@ impl Database {
     /// Java type and method signatures supply superclass and interface names,
     /// overload parameter lists, and the return type of chained calls. A Java
     /// field stores its whole declaration, initializer included; each row
-    /// keeps only the modifiers, type and name before the initializer, so a
-    /// large constant is read once and dropped rather than kept resident.
+    /// keeps only the named declarator's type and private modifier for resolution.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1284,16 +1283,14 @@ impl Database {
     }
 }
 
-/// [`row_to_node`] for the resolution load: a Java field keeps only the part
-/// of its declaration that precedes the initializer.
+/// [`row_to_node`] for the resolution load: compact Java field declarations.
 fn row_to_resolution_node(row: &libsql::Row) -> std::result::Result<Node, libsql::Error> {
     let mut node = row_to_node(row)?;
     if node.kind == NodeKind::Field {
-        if let Some(signature) = node.signature.as_mut() {
-            let header = crate::extraction::java_calls::field_header(signature).len();
-            signature.truncate(header);
-            signature.shrink_to_fit();
-        }
+        node.signature = node.signature.as_deref().and_then(|signature| {
+            crate::extraction::java_calls::field_declaration(signature, &node.name)
+                .map(|field| field.signature(&node.name))
+        });
     }
     Ok(node)
 }

@@ -1,11 +1,46 @@
 //! Call-site evidence shared by Java extraction and project-wide resolution.
 
+use std::cell::RefCell;
+
 use serde::{Deserialize, Serialize};
-use tree_sitter::Node;
+use tree_sitter::{Node, Parser};
 
 use crate::types::NodeKind;
 
 const PREFIX: &str = "<java-call:";
+
+thread_local! {
+    static PARSER: RefCell<Option<Parser>> = RefCell::new({
+        let mut parser = Parser::new();
+        parser
+            .set_language(&super::ts_provider::language("java"))
+            .ok()
+            .map(|()| parser)
+    });
+}
+
+pub(crate) fn parse_declaration<T>(
+    source: &str,
+    inspect: impl FnOnce(Node<'_>) -> Option<T>,
+) -> Option<T> {
+    let tree = PARSER.with_borrow_mut(|parser| parser.as_mut()?.parse(source, None))?;
+    inspect(tree.root_node().named_child(0)?)
+}
+
+pub(crate) fn has_modifier(declaration: Node<'_>, name: &str) -> bool {
+    let mut cursor = declaration.walk();
+    let found = declaration
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "modifiers")
+        .any(|modifiers| {
+            let mut cursor = modifiers.walk();
+            let found = modifiers
+                .children(&mut cursor)
+                .any(|modifier| modifier.kind() == name);
+            found
+        });
+    found
+}
 
 /// Receiver chains deeper than this are recorded as [`Receiver::Unknown`]:
 /// every link nests the evidence of the links before it, so an unbounded
@@ -70,20 +105,79 @@ pub(crate) fn type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         }
         "array_type" => {
             let element = type_name(node.child_by_field_name("element")?, source)?;
-            let dimensions = node
-                .child_by_field_name("dimensions")?
-                .utf8_text(source)
-                .ok()?;
-            Some(format!(
-                "{element}{}",
-                "[]".repeat(dimensions.matches('[').count())
-            ))
+            Some(with_dimensions(element, node))
         }
         "type_identifier" | "integral_type" | "floating_point_type" | "boolean_type" => {
             Some(node.utf8_text(source).ok()?.to_string())
         }
         _ => None,
     }
+}
+
+/// Java allows dimensions both in the shared type and after a declarator's name.
+pub(crate) fn with_dimensions(mut ty: String, declaration: Node<'_>) -> String {
+    if let Some(dimensions) = declaration.child_by_field_name("dimensions") {
+        let mut cursor = dimensions.walk();
+        let rank = dimensions
+            .children(&mut cursor)
+            .filter(|child| child.kind() == "[")
+            .count();
+        ty.push_str(&"[]".repeat(rank));
+    }
+    ty
+}
+
+pub(crate) struct FieldDeclaration {
+    pub ty: String,
+    pub is_private: bool,
+}
+
+impl FieldDeclaration {
+    pub fn signature(&self, name: &str) -> String {
+        let modifier = if self.is_private { "private " } else { "" };
+        format!("{modifier}{} {name}", self.ty)
+    }
+}
+
+/// Read the named field's type and private modifier. The first declarator
+/// can be read without parsing its initializer. Later ones require the full
+/// tree because an initializer can itself contain commas.
+pub(crate) fn field_declaration(declaration: &str, name: &str) -> Option<FieldDeclaration> {
+    let parse = |declaration| {
+        let source = format!("class Holder {{ {declaration}\n; }}");
+        parse_declaration(&source, |class| {
+            let body = class.child_by_field_name("body")?;
+            let mut cursor = body.walk();
+            let field = body
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "field_declaration")?;
+            let mut cursor = field.walk();
+            let declarator = field
+                .children_by_field_name("declarator", &mut cursor)
+                .find(|child| {
+                    child
+                        .child_by_field_name("name")
+                        .and_then(|ident| ident.utf8_text(source.as_bytes()).ok())
+                        == Some(name)
+                })?;
+            let ty = field.child_by_field_name("type")?;
+            if ty.has_error() {
+                return None;
+            }
+            Some(FieldDeclaration {
+                ty: with_dimensions(type_name(ty, source.as_bytes())?, declarator),
+                is_private: has_modifier(field, "private"),
+            })
+        })
+    };
+    let header = field_header(declaration);
+    parse(header).or_else(|| {
+        if header == declaration {
+            None
+        } else {
+            parse(declaration)
+        }
+    })
 }
 
 /// Node kinds whose declarations Java call resolution reads: packages and
@@ -139,7 +233,7 @@ pub(crate) fn is_java_path(path: &str) -> bool {
 /// The part of a Java field declaration before its first initializer: the
 /// modifiers, type and first declarator. An `=` inside annotation arguments,
 /// string or character literals, or comments does not start an initializer.
-pub(crate) fn field_header(declaration: &str) -> &str {
+fn field_header(declaration: &str) -> &str {
     let bytes = declaration.as_bytes();
     let mut depth = 0usize;
     let mut index = 0;

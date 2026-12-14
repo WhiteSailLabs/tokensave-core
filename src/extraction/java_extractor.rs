@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
-use super::java_calls::{type_name, Invocation, Receiver, MAX_CHAIN_DEPTH};
+use super::java_calls::{type_name, with_dimensions, Invocation, Receiver, MAX_CHAIN_DEPTH};
 use crate::extraction::complexity::{count_complexity, JAVA_COMPLEXITY};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
@@ -1644,7 +1644,11 @@ impl JavaExtractor {
     ) -> Option<TsNode<'tree>> {
         let ty = declaration.child_by_field_name("type")?;
         if state.node_text(ty) != "var" {
-            return Some(ty);
+            return Some(if binding.child_by_field_name("dimensions").is_some() {
+                binding
+            } else {
+                ty
+            });
         }
         let value = binding.child_by_field_name("value")?;
         (value.kind() == "object_creation_expression")
@@ -1701,8 +1705,8 @@ impl JavaExtractor {
                         .named_children(&mut cursor)
                         .filter(|node| node.kind() == "field_declaration")
                     {
-                        if Self::variable_declarator(state, field, name).is_some() {
-                            return field.child_by_field_name("type");
+                        if let Some(binding) = Self::variable_declarator(state, field, name) {
+                            return Self::declared_or_inferred_type(state, field, binding);
                         }
                     }
                 }
@@ -2127,7 +2131,16 @@ impl JavaExtractor {
 
     fn expression_type(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {
         let ty = match node.kind() {
-            "identifier" => Self::receiver_declared_type(state, node, &state.node_text(node))?,
+            "identifier" => {
+                let binding = Self::receiver_declared_type(state, node, &state.node_text(node))?;
+                if binding.kind() == "variable_declarator"
+                    && binding.child_by_field_name("dimensions").is_some()
+                {
+                    let ty = binding.parent()?.child_by_field_name("type")?;
+                    return Some(with_dimensions(type_name(ty, &state.source)?, binding));
+                }
+                binding
+            }
             "object_creation_expression" if !Self::has_child_of_kind(node, "class_body") => {
                 node.child_by_field_name("type")?
             }
@@ -2137,11 +2150,15 @@ impl JavaExtractor {
                 let body = std::iter::successors(node.parent(), TsNode::parent)
                     .find(|parent| parent.kind() == "class_body")?;
                 let mut cursor = body.walk();
-                let field = body.named_children(&mut cursor).find(|field| {
-                    field.kind() == "field_declaration"
-                        && Self::variable_declarator(state, *field, &name).is_some()
-                })?;
-                field.child_by_field_name("type")?
+                let (field, binding) = body
+                    .named_children(&mut cursor)
+                    .filter(|field| field.kind() == "field_declaration")
+                    .find_map(|field| {
+                        Self::variable_declarator(state, field, &name)
+                            .map(|binding| (field, binding))
+                    })?;
+                let ty = type_name(field.child_by_field_name("type")?, &state.source)?;
+                return Some(with_dimensions(ty, binding));
             }
             "parenthesized_expression" => {
                 return Self::expression_type(state, node.named_child(0)?)
