@@ -1511,10 +1511,15 @@ impl TokenSave {
                 }
                 existing.push(path);
             } else {
+                // Mirror the removal branch of the full sync, so references
+                // that resolved through the removed declarations are retried.
+                touched.touch_file(&path);
+                let old = self.db.touched_nodes_by_file(&path).await?;
                 if is_ruby_template(&path) {
-                    let old = self.db.touched_nodes_by_file(&path).await?;
                     ruby_changed |= template_changes_reopenings(&path, &old, &[]);
                 }
+                touched.touch_nodes(&old);
+                self.touch_java_surface(&mut touched, &path, &[]).await?;
                 self.db.delete_file(&path).await?;
             }
         }

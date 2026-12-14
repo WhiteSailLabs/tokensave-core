@@ -1131,3 +1131,225 @@ async fn java_method_on_receiver_with_a_deep_hierarchy() {
         vec![run]
     );
 }
+
+#[tokio::test]
+async fn java_dimensions_after_a_parameter_or_loop_variable_name_select_the_array_overload() {
+    let src = r#"package probe;
+class A {
+    void f(String s) {}
+    void f(String[] s) {}
+    void main(String args[]) { this.f(args); }
+    void loop(String[][] m) { for (String row[] : m) { this.f(row); } }
+}
+"#;
+    let (_dir, ts) = index_files(&[("src/probe/A.java", src)]).await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let scalar = find_overload(&nodes, "::A::f", "void f(String s)");
+    let array = find_overload(&nodes, "::A::f", "void f(String[] s)");
+    assert!(caller_qualified_names(&ts, scalar).await.is_empty());
+    assert_eq!(
+        caller_qualified_names(&ts, array).await,
+        vec![
+            find_method(&nodes, "::A::loop").qualified_name.clone(),
+            find_method(&nodes, "::A::main").qualified_name.clone(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn java_inner_type_fields_hide_outer_fields_of_the_same_name() {
+    let src = r#"package probe;
+class Foo { void save() {} void run() {} }
+class Bar { void save() {} void run() {} }
+class Base { protected Bar x; }
+class Outer {
+    Foo repo;
+    Foo x;
+    interface I {
+        Bar repo = new Bar();
+        default void viaThis() { this.repo.save(); }
+        default void bare() { repo.save(); }
+    }
+    class Inner extends Base {
+        void inherited() { x.run(); }
+    }
+    Object anonymous() {
+        return new Base() {
+            void inheritedAnonymously() { x.run(); }
+        };
+    }
+    class Plain {
+        void outer() { x.run(); }
+    }
+}
+"#;
+    let (_dir, ts) = index_files(&[("src/probe/Outer.java", src)]).await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let callers = |suffix: &str| caller_qualified_names(&ts, find_method(&nodes, suffix));
+    let caller = |suffix: &str| find_method(&nodes, suffix).qualified_name.clone();
+
+    assert!(callers("::Foo::save").await.is_empty());
+    assert_eq!(
+        callers("::Bar::save").await,
+        vec![caller("::I::bare"), caller("::I::viaThis")]
+    );
+    // An inherited field hides the outer one; without inheritance the outer
+    // field is used.
+    assert_eq!(
+        callers("::Bar::run").await,
+        vec![
+            caller("::Inner::inherited"),
+            caller("::inheritedAnonymously")
+        ]
+    );
+    assert_eq!(callers("::Foo::run").await, vec![caller("::Plain::outer")]);
+}
+
+#[tokio::test]
+async fn java_earlier_resource_is_in_scope_in_a_later_resource() {
+    let src = r#"package probe;
+class Conn implements AutoCloseable { Stmt create() { return null; } public void close() {} }
+class Stmt implements AutoCloseable { public void close() {} }
+class Cache { Stmt create() { return null; } }
+class Dao {
+    Cache c;
+    Conn open() { return new Conn(); }
+    void run() {
+        try (Conn c = open(); Stmt s = c.create()) {}
+    }
+}
+"#;
+    let (_dir, ts) = index_files(&[("src/probe/Dao.java", src)]).await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let callers = |suffix: &str| caller_qualified_names(&ts, find_method(&nodes, suffix));
+    assert!(callers("::Cache::create").await.is_empty());
+    assert_eq!(
+        callers("::Conn::create").await,
+        vec![find_method(&nodes, "::Dao::run").qualified_name.clone()]
+    );
+}
+
+#[tokio::test]
+async fn java_catch_parameters_and_inherited_this_fields_are_typed() {
+    let src = r#"package probe;
+class AppException extends RuntimeException { void report() {} }
+class Audit { void report() {} }
+class Repo { void save() {} }
+class Other { void save() {} }
+abstract class BaseService { protected Repo repo; }
+class Service extends BaseService {
+    void caught() {
+        try { } catch (AppException e) { e.report(); }
+    }
+    void inherited() { this.repo.save(); }
+}
+"#;
+    let (_dir, ts) = index_files(&[("src/probe/Service.java", src)]).await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let callers = |suffix: &str| caller_qualified_names(&ts, find_method(&nodes, suffix));
+    let caller = |suffix: &str| find_method(&nodes, suffix).qualified_name.clone();
+    assert_eq!(
+        callers("::AppException::report").await,
+        vec![caller("::Service::caught")]
+    );
+    assert!(callers("::Audit::report").await.is_empty());
+    assert_eq!(
+        callers("::Repo::save").await,
+        vec![caller("::Service::inherited")]
+    );
+    assert!(callers("::Other::save").await.is_empty());
+}
+
+#[tokio::test]
+async fn java_call_with_an_unknown_receiver_is_recorded_as_ambiguous() {
+    let src = r#"package probe;
+import java.util.List;
+class A { void save() {} }
+class B { void save() {} }
+class C { void close() {} }
+class D { void close() {} }
+class Caller {
+    void run(List<Object> items, StringBuilder builder) {
+        items.forEach(x -> x.save());
+        builder.close();
+    }
+}
+"#;
+    let path = "src/probe/Caller.java";
+    let (_dir, ts) = index_files(&[(path, src)]).await;
+    let ambiguous = ts
+        .db()
+        .get_ambiguous_calls(Some(path), 100)
+        .await
+        .expect("ambiguous calls");
+    let names: Vec<&str> = ambiguous
+        .iter()
+        .map(|call| call.reference_name.rsplit('.').next().unwrap_or_default())
+        .collect();
+    // The untyped lambda parameter is a genuine tie; a call on a known
+    // library type is not.
+    assert_eq!(names, vec!["save"], "{ambiguous:?}");
+    assert_eq!(ambiguous[0].candidate_node_ids.len(), 2);
+}
+
+#[tokio::test]
+async fn java_header_ending_in_a_line_comment_still_resolves() {
+    let src = "package probe;\n\
+        class Base {\n    void inherited() {}\n}\n\
+        class Repo extends Base // header note\n{\n\
+            public void save(String name) // NOSONAR\n    {\n    }\n\
+            public void save(int id) // NOSONAR\n    {\n    }\n}\n\
+        class Other extends Base { public void save(String name) {} }\n\
+        class User {\n    void run(Repo repo) { repo.save(\"x\"); repo.inherited(); }\n}\n";
+    let (_dir, ts) = index_files(&[("src/probe/Repo.java", src)]).await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let callers = |suffix: &str| caller_qualified_names(&ts, find_method(&nodes, suffix));
+    let caller = find_method(&nodes, "::User::run").qualified_name.clone();
+    let by_name = find_overload(
+        &nodes,
+        "::Repo::save",
+        "public void save(String name) // NOSONAR",
+    );
+    let by_id = find_overload(
+        &nodes,
+        "::Repo::save",
+        "public void save(int id) // NOSONAR",
+    );
+    assert_eq!(
+        caller_qualified_names(&ts, by_name).await,
+        vec![caller.clone()]
+    );
+    assert!(caller_qualified_names(&ts, by_id).await.is_empty());
+    assert!(callers("::Other::save").await.is_empty());
+    assert_eq!(callers("::Base::inherited").await, vec![caller]);
+}
+
+#[tokio::test]
+async fn java_targeted_sync_of_a_deleted_supertype_drops_inherited_call_edges() {
+    let b_path = "src/probe/B.java";
+    let (dir, ts) = index_files(&[
+        ("src/probe/A.java", "package probe; class A extends B {}"),
+        (b_path, "package probe; class B extends C {}"),
+        (
+            "src/probe/C.java",
+            "package probe; class C { void foo() {} }",
+        ),
+        (
+            "src/probe/D.java",
+            "package probe; class D { void run(A a) { a.foo(); } }",
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let foo = find_method(&nodes, "::C::foo").clone();
+    assert_eq!(
+        caller_qualified_names(&ts, &foo).await,
+        vec![find_method(&nodes, "::D::run").qualified_name.clone()]
+    );
+
+    fs::remove_file(dir.path().join(b_path)).expect("delete the intermediate supertype");
+    ts.sync_if_stale(&[b_path.to_string()])
+        .await
+        .expect("targeted sync");
+    assert!(caller_qualified_names(&ts, &foo).await.is_empty());
+}

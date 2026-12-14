@@ -49,7 +49,8 @@ impl CallType {
 
 impl Method {
     fn parse(node: &Node, resolve_type: impl Fn(&str) -> CallType) -> Option<Self> {
-        let source = format!("class Holder {{ {}; }}", node.signature.as_deref()?);
+        // A newline keeps a trailing `//` comment from swallowing the `;`.
+        let source = format!("class Holder {{ {}\n; }}", node.signature.as_deref()?);
         parse_declaration(&source, |class| {
             let body = class.child_by_field_name("body")?;
             let mut cursor = body.walk();
@@ -134,7 +135,7 @@ impl Hierarchy {
                 interfaces: vec![base.to_string()],
             };
         }
-        let source = format!("{signature} {{}}");
+        let source = format!("{signature}\n{{}}");
         parse_declaration(&source, |declaration| {
             let mut hierarchy = Self::default();
             let mut cursor = declaration.walk();

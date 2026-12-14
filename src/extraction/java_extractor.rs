@@ -1672,6 +1672,61 @@ impl JavaExtractor {
             .flatten()
     }
 
+    /// The declared type of a parameter or for-each variable, or the
+    /// declaration itself when dimensions follow its name (`String args[]`),
+    /// so [`Self::expression_type`] can add them.
+    fn declared_type_with_dimensions(declaration: TsNode<'_>) -> Option<TsNode<'_>> {
+        if declaration.child_by_field_name("dimensions").is_some() {
+            return Some(declaration);
+        }
+        declaration
+            .child_by_field_name("type")
+            .or(Some(declaration))
+    }
+
+    /// The node holding a type's member declarations.
+    fn is_type_body(node: TsNode<'_>) -> bool {
+        matches!(
+            node.kind(),
+            "class_body" | "interface_body" | "enum_body_declarations" | "annotation_type_body"
+        )
+    }
+
+    /// The declaration and declarator of field `name` declared directly in
+    /// type body `body`.
+    fn own_field<'tree>(
+        state: &ExtractionState,
+        body: TsNode<'tree>,
+        name: &str,
+    ) -> Option<(TsNode<'tree>, TsNode<'tree>)> {
+        let mut cursor = body.walk();
+        let found = body
+            .named_children(&mut cursor)
+            .filter(|node| matches!(node.kind(), "field_declaration" | "constant_declaration"))
+            .find_map(|field| {
+                Self::variable_declarator(state, field, name).map(|binding| (field, binding))
+            });
+        found
+    }
+
+    /// Whether the type owning `body` can inherit fields from an indexed
+    /// type: it names a superclass or superinterface, or is anonymous.
+    fn may_inherit_fields(body: TsNode<'_>) -> bool {
+        let declaration = if body.kind() == "enum_body_declarations" {
+            body.parent().and_then(|enum_body| enum_body.parent())
+        } else {
+            body.parent()
+        };
+        declaration.is_some_and(|declaration| match declaration.kind() {
+            "object_creation_expression" | "enum_constant" => true,
+            _ => {
+                Self::has_child_of_kind(declaration, "superclass")
+                    || Self::has_child_of_kind(declaration, "super_interfaces")
+                    || Self::has_child_of_kind(declaration, "extends_interfaces")
+            }
+        })
+    }
+
     fn receiver_declared_type<'tree>(
         state: &ExtractionState,
         object: TsNode<'tree>,
@@ -1681,6 +1736,7 @@ impl JavaExtractor {
             node.child_by_field_name("name")
                 .is_some_and(|ident| state.node_text(ident) == name)
         };
+        let mut crossed_inheriting_type = false;
         for node in std::iter::successors(Some(object), TsNode::parent) {
             let Some(parent) = node.parent() else { break };
             if Self::is_local_block(parent) {
@@ -1705,7 +1761,7 @@ impl JavaExtractor {
                     let mut cursor = parameters.walk();
                     for parameter in parameters.named_children(&mut cursor) {
                         if has_name(parameter) {
-                            return parameter.child_by_field_name("type").or(Some(parameter));
+                            return Self::declared_type_with_dimensions(parameter);
                         }
                         if (parameter.kind() == "identifier" && state.node_text(parameter) == name)
                             || (parameter.kind() == "spread_parameter"
@@ -1715,16 +1771,16 @@ impl JavaExtractor {
                         }
                     }
                 }
-                "class_body" => {
-                    let mut cursor = parent.walk();
-                    for field in parent
-                        .named_children(&mut cursor)
-                        .filter(|node| node.kind() == "field_declaration")
-                    {
-                        if let Some(binding) = Self::variable_declarator(state, field, name) {
-                            return Self::declared_or_inferred_type(state, field, binding);
+                _ if Self::is_type_body(parent) => {
+                    if let Some((field, binding)) = Self::own_field(state, parent, name) {
+                        // A field an inner type inherits hides this one; the
+                        // resolver looks it up through each hierarchy in turn.
+                        if crossed_inheriting_type {
+                            return None;
                         }
+                        return Self::declared_or_inferred_type(state, field, binding);
                     }
+                    crossed_inheriting_type |= Self::may_inherit_fields(parent);
                 }
                 "for_statement" => {
                     if let Some(init) = parent
@@ -1740,15 +1796,32 @@ impl JavaExtractor {
                 "enhanced_for_statement"
                     if parent.child_by_field_name("body") == Some(node) && has_name(parent) =>
                 {
-                    return parent.child_by_field_name("type");
+                    return Self::declared_type_with_dimensions(parent);
                 }
                 "catch_clause" => {
                     let mut cursor = parent.walk();
-                    if parent
+                    let parameter = parent
                         .named_children(&mut cursor)
-                        .any(|child| child.kind() == "catch_formal_parameter" && has_name(child))
-                    {
-                        return Some(parent);
+                        .find(|child| child.kind() == "catch_formal_parameter" && has_name(*child));
+                    if let Some(parameter) = parameter {
+                        // A multi-catch `A | B` has no single static type.
+                        let single = parameter
+                            .named_children(&mut parameter.walk())
+                            .find(|child| child.kind() == "catch_type")
+                            .filter(|ty| ty.named_child_count() == 1)
+                            .and_then(|ty| ty.named_child(0));
+                        return single.or(Some(parent));
+                    }
+                }
+                "resource_specification" => {
+                    let earlier = std::iter::successors(
+                        node.prev_named_sibling(),
+                        TsNode::prev_named_sibling,
+                    )
+                    .find(|resource| resource.kind() == "resource" && has_name(*resource));
+                    if let Some(resource) = earlier {
+                        return Self::declared_or_inferred_type(state, resource, resource)
+                            .or(Some(resource));
                     }
                 }
                 "try_with_resources_statement"
@@ -2057,6 +2130,14 @@ impl JavaExtractor {
                     return Receiver::Value(ty);
                 }
                 let text = state.node_text(object);
+                // `this.x` with no field `x` in the enclosing body: inherited.
+                if let Some(field) = object
+                    .child_by_field_name("object")
+                    .filter(|object| object.kind() == "this")
+                    .and_then(|_| object.child_by_field_name("field"))
+                {
+                    return Receiver::Field(state.node_text(field));
+                }
                 let mut root = object;
                 while root.kind() == "field_access" {
                     let Some(next) = root.child_by_field_name("object") else {
@@ -2149,10 +2230,14 @@ impl JavaExtractor {
         let ty = match node.kind() {
             "identifier" => {
                 let binding = Self::receiver_declared_type(state, node, &state.node_text(node))?;
-                if binding.kind() == "variable_declarator"
-                    && binding.child_by_field_name("dimensions").is_some()
-                {
-                    let ty = binding.parent()?.child_by_field_name("type")?;
+                if binding.child_by_field_name("dimensions").is_some() {
+                    // A declarator's type is on its declaration; a parameter's
+                    // and a for-each variable's on themselves.
+                    let ty = if binding.kind() == "variable_declarator" {
+                        binding.parent()?.child_by_field_name("type")?
+                    } else {
+                        binding.child_by_field_name("type")?
+                    };
                     return Some(with_dimensions(type_name(ty, &state.source)?, binding));
                 }
                 binding
@@ -2164,15 +2249,8 @@ impl JavaExtractor {
             "field_access" if node.child_by_field_name("object")?.kind() == "this" => {
                 let name = state.node_text(node.child_by_field_name("field")?);
                 let body = std::iter::successors(node.parent(), TsNode::parent)
-                    .find(|parent| parent.kind() == "class_body")?;
-                let mut cursor = body.walk();
-                let (field, binding) = body
-                    .named_children(&mut cursor)
-                    .filter(|field| field.kind() == "field_declaration")
-                    .find_map(|field| {
-                        Self::variable_declarator(state, field, &name)
-                            .map(|binding| (field, binding))
-                    })?;
+                    .find(|parent| Self::is_type_body(*parent))?;
+                let (field, binding) = Self::own_field(state, body, &name)?;
                 let ty = type_name(field.child_by_field_name("type")?, &state.source)?;
                 return Some(with_dimensions(ty, binding));
             }

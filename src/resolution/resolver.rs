@@ -3174,7 +3174,10 @@ impl<'a> ReferenceResolver<'a> {
         {
             return None;
         }
-        if uref.reference_kind != EdgeKind::Calls || is_java_method_call(uref) {
+        if uref.reference_kind != EdgeKind::Calls
+            || self.is_java_extractor_bound_call(uref)
+            || (is_java_method_call(uref) && !has_unknown_java_receiver(uref))
+        {
             return None;
         }
         // A GDScript typed ref that did not resolve is not a name tie: its
@@ -3260,6 +3263,16 @@ fn is_java_method_call(reference: &UnresolvedRef) -> bool {
         && lang_from_path(&reference.file_path) == "java"
         && !reference.reference_name.starts_with("new ")
         && (reference.reference_name.contains('.') || reference.reference_name.contains("::"))
+}
+
+/// Whether a Java call's receiver type is unknown: the extractor could not
+/// type it, or it names a field no indexed type declares. Such a call stays
+/// unresolved, but a tie among same-named methods remains a genuine ambiguity
+/// that rename planning must see.
+fn has_unknown_java_receiver(reference: &UnresolvedRef) -> bool {
+    use crate::extraction::java_calls::{Invocation, Receiver};
+    Invocation::decode(&reference.reference_name)
+        .is_some_and(|call| matches!(call.receiver, Receiver::Unknown | Receiver::Field(_)))
 }
 
 /// Directory prefixes of every indexed `Package.swift` manifest: `""` for one at
