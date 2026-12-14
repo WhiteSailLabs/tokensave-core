@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 mod frameworks;
+mod java;
 
 use super::constants::{
     CONFIDENCE_FLOOR, DIRECTORY_MODULE_STEMS, MAX_SCOPE_OWNER_DEPTH, RELATIVE_PATH_SEGMENTS,
@@ -705,7 +706,7 @@ fn is_external_csharp_namespace(name: &str) -> bool {
 }
 
 /// Infer a coarse language tag from a file path extension.
-fn lang_from_path(path: &str) -> &'static str {
+pub(super) fn lang_from_path(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "rs" => "rust",
         "go" => "go",
@@ -839,6 +840,7 @@ pub struct ReferenceResolver<'a> {
     /// holding an indexed `Package.swift`. Only `Sources/<Target>/` and
     /// `Tests/<Target>/` directly below one of these are `SwiftPM` targets.
     swift_package_roots: HashSet<&'a str>,
+    java: java::JavaIndex<'a>,
 }
 
 /// References paired with their position in the slice `resolve_all` was given,
@@ -854,8 +856,10 @@ impl<'a> ReferenceResolver<'a> {
         let mut ruby_constant_bindings: HashMap<&'a str, Vec<&'a Node>> = HashMap::new();
         let mut suffix_cache: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
+        let mut java = java::JavaIndex::default();
 
         for node in all_nodes {
+            java.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
             if node.kind == NodeKind::File {
                 file_nodes.insert(node.file_path.as_str(), node);
@@ -975,6 +979,7 @@ impl<'a> ReferenceResolver<'a> {
             go_import_qualifiers,
             swift_package_roots: swift_package_roots(&file_nodes),
             file_nodes,
+            java,
         }
     }
 
@@ -1130,6 +1135,9 @@ impl<'a> ReferenceResolver<'a> {
         // Method-local Java receivers are bound during extraction.
         if self.is_java_extractor_bound_call(uref) {
             return None;
+        }
+        if is_java_method_call(uref) {
+            return self.resolve_java_call(uref);
         }
 
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
@@ -2997,6 +3005,16 @@ impl<'a> ReferenceResolver<'a> {
     /// (an upper-case qualifier that names nothing in the graph), and a
     /// standard-library path (`std::io::Error`, Rust only).
     fn is_unresolvable_path(&self, uref: &UnresolvedRef, qualifier: &str) -> bool {
+        if uref.reference_kind == EdgeKind::Calls
+            && matches!(
+                lang_from_path(&uref.file_path),
+                "python" | "typescript" | "javascript"
+            )
+        {
+            // These qualified calls carry receiver-type evidence. An absent
+            // receiver type cannot be replaced with a different class.
+            return true;
+        }
         if lang_from_path(&uref.file_path) == "rust"
             && qualifier
                 .split("::")
@@ -3164,7 +3182,7 @@ impl<'a> ReferenceResolver<'a> {
         {
             return None;
         }
-        if uref.reference_kind != EdgeKind::Calls || self.is_java_extractor_bound_call(uref) {
+        if uref.reference_kind != EdgeKind::Calls || is_java_method_call(uref) {
             return None;
         }
         // A GDScript typed ref that did not resolve is not a name tie: its
@@ -3243,6 +3261,13 @@ impl<'a> ReferenceResolver<'a> {
         winners.sort_by(|a, b| a.id.cmp(&b.id));
         winners
     }
+}
+
+fn is_java_method_call(reference: &UnresolvedRef) -> bool {
+    reference.reference_kind == EdgeKind::Calls
+        && lang_from_path(&reference.file_path) == "java"
+        && !reference.reference_name.starts_with("new ")
+        && (reference.reference_name.contains('.') || reference.reference_name.contains("::"))
 }
 
 /// Directory prefixes of every indexed `Package.swift` manifest: `""` for one at

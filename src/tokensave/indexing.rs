@@ -7,6 +7,7 @@ use crate::profile::{IndexPhase, SyncPhase};
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
+const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v1";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -774,7 +775,7 @@ impl TokenSave {
             let d = crate::language_detection::statistics() - detection_before;
             on_verbose(&format!("automatic language detection: {} examined, {} shebang, {} content, {} unsupported, {} cache hits, {:.3}ms (process-local counters)", d.examined, d.shebang, d.content, d.unsupported, d.cache_hits, d.micros as f64 / 1000.0));
         }
-        let (extractions, _skipped) = extract_files_isolated(
+        let (extractions, skipped) = extract_files_isolated(
             &project_root,
             registry,
             files.clone(),
@@ -1004,6 +1005,13 @@ impl TokenSave {
                 .await?;
             self.db
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
+                .await?;
+        }
+        if self.registry.extractor_for_language("java").is_some()
+            && !skipped.iter().any(|(path, _)| path.ends_with(".java"))
+        {
+            self.db
+                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
                 .await?;
         }
 
@@ -1829,6 +1837,19 @@ impl TokenSave {
                 .get_metadata(RAILS_ROUTE_REFERENCES_METADATA)
                 .await?
                 .is_none();
+        let backfill_java = self.registry.extractor_for_language("java").is_some()
+            && self
+                .db
+                .get_metadata(JAVA_CALL_EVIDENCE_METADATA)
+                .await?
+                .is_none();
+        let legacy_java = |path: &str| {
+            backfill_java
+                && path.ends_with(".java")
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+        };
 
         let detection_fingerprint = format!(
             "v2:{:?}:{:?}",
@@ -1868,6 +1889,7 @@ impl TokenSave {
                 Some(record) => {
                     if dispatch_changed
                         || branch_transition
+                        || legacy_java(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -1941,6 +1963,7 @@ impl TokenSave {
                     if !dispatch_changed
                         && record.content_hash == *new_hash
                         && !(detection_changed && detection_can_change(path))
+                        && !legacy_java(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2288,6 +2311,11 @@ impl TokenSave {
         if backfill_routes {
             self.db
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
+                .await?;
+        }
+        if backfill_java && !skipped.iter().any(|(path, _)| path.ends_with(".java")) {
+            self.db
+                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
                 .await?;
         }
 

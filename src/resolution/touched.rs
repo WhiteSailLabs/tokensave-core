@@ -120,6 +120,7 @@ pub struct TouchedSet {
     files: HashSet<String>,
     names: HashSet<String>,
     csharp_changed: bool,
+    java_changed: bool,
 }
 
 impl TouchedSet {
@@ -133,6 +134,7 @@ impl TouchedSet {
     pub fn touch_file(&mut self, path: &str) {
         self.files.insert(path.to_string());
         self.csharp_changed |= super::resolver::is_csharp(path);
+        self.java_changed |= super::resolver::lang_from_path(path) == "java";
     }
 
     /// Records nodes that were inserted or deleted this sync.
@@ -160,6 +162,9 @@ impl TouchedSet {
     /// added or removed (#647).
     pub fn needs_resolve(&self, file_path: &str, reference_name: &str) -> bool {
         self.files.contains(file_path)
+            // A superclass or chained return type can change in a file that
+            // contributes neither the receiver name nor the final method.
+            || (self.java_changed && super::resolver::lang_from_path(file_path) == "java")
             || self.names.contains(reference_name)
             || self.names.contains(super::simple_ref_name(reference_name))
             || (self.csharp_changed

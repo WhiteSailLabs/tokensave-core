@@ -73,7 +73,11 @@ fn owns_call(result: &ExtractionResult, from: &Node, reference_name: &str) -> bo
     result.unresolved_refs.iter().any(|reference| {
         reference.from_node_id == from.id
             && reference.reference_kind == EdgeKind::Calls
-            && reference.reference_name == reference_name
+            && (reference.reference_name == reference_name
+                || reference
+                    .reference_name
+                    .split_once(">::")
+                    .is_some_and(|(_, spelling)| spelling == reference_name))
     })
 }
 
