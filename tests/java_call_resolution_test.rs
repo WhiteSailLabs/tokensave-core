@@ -968,6 +968,7 @@ class Calls {
 
 /// The resolution load compacts Java field declarations only: GDScript fields
 /// keep the signature their receiver typing reads.
+#[cfg(feature = "lang-gdscript")]
 #[tokio::test]
 async fn gdscript_field_receivers_keep_their_signatures() {
     let (_dir, ts) = index_files(&[
@@ -1001,20 +1002,68 @@ async fn java_call_on_kotlin_receiver_resolves() {
             "package probe\n\nclass KotlinRepo {\n    fun load() {}\n}\n",
         ),
         (
+            "src/other/KotlinRepo.kt",
+            "package other\n\nclass KotlinRepo {\n    fun load() {}\n}\n",
+        ),
+        (
             "src/probe/User.java",
             "package probe;\nclass Decoy { void load() {} }\n\
-             class User { void run(KotlinRepo repo) { repo.load(); } }\n",
+             class User {\n\
+                 void run(KotlinRepo repo) { repo.load(); }\n\
+                 void qualified(other.KotlinRepo repo) { repo.load(); }\n\
+             }\n",
+        ),
+        (
+            "src/client/Client.java",
+            "package client;\nimport other.KotlinRepo;\n\
+             class Client { void imported(KotlinRepo repo) { repo.load(); } }\n",
         ),
     ])
     .await;
     let nodes = ts.get_all_nodes().await.expect("get nodes");
     let load = nodes
         .iter()
-        .find(|n| n.name == "load" && n.file_path.ends_with(".kt"))
-        .expect("KotlinRepo.load");
+        .find(|n| n.name == "load" && n.file_path == "src/probe/KotlinRepo.kt")
+        .expect("probe.KotlinRepo.load");
     let run = find_method(&nodes, "::User::run").qualified_name.clone();
     assert_eq!(caller_qualified_names(&ts, load).await, vec![run]);
     let decoy = find_method(&nodes, "::Decoy::load");
+    assert!(caller_qualified_names(&ts, decoy).await.is_empty());
+    let other = nodes
+        .iter()
+        .find(|n| n.name == "load" && n.file_path == "src/other/KotlinRepo.kt")
+        .expect("other.KotlinRepo.load");
+    let imported = find_method(&nodes, "::Client::imported")
+        .qualified_name
+        .clone();
+    let qualified = find_method(&nodes, "::User::qualified")
+        .qualified_name
+        .clone();
+    assert_eq!(
+        caller_qualified_names(&ts, other).await,
+        vec![imported, qualified]
+    );
+}
+
+#[tokio::test]
+async fn java_external_receiver_does_not_bind_to_kotlin_type_in_another_package() {
+    let (_dir, ts) = index_files(&[
+        (
+            "src/probe/Date.kt",
+            "package probe\n\nclass Date { fun getTime(): Long = 1 }\n",
+        ),
+        (
+            "src/probe/User.java",
+            "package probe;\nimport java.util.Date;\n\
+             class User {\n\
+                 long imported(Date date) { return date.getTime(); }\n\
+                 long qualified(java.util.Date date) { return date.getTime(); }\n\
+             }\n",
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let decoy = find_method(&nodes, "::Date::getTime");
     assert!(caller_qualified_names(&ts, decoy).await.is_empty());
 }
 

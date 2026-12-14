@@ -1139,7 +1139,7 @@ impl<'a> ReferenceResolver<'a> {
         if is_java_method_call(uref) {
             return self
                 .resolve_java_call(uref)
-                .or_else(|| self.try_qualified_match(&self.java_call_on_jvm_type(uref)?));
+                .or_else(|| self.resolve_java_call_on_jvm_type(uref));
         }
 
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's

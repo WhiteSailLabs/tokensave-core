@@ -15,7 +15,7 @@ use crate::extraction::java_calls::{
 
 #[derive(Default)]
 pub(super) struct JavaIndex<'a> {
-    packages: HashMap<&'a str, &'a str>,
+    packages: HashMap<&'a str, Option<&'a str>>,
     imports: HashMap<&'a str, Vec<&'a Node>>,
     types: HashMap<&'a str, OnceLock<Hierarchy>>,
     methods: HashMap<&'a str, OnceLock<Option<Method>>>,
@@ -165,12 +165,21 @@ impl Hierarchy {
 
 impl<'a> JavaIndex<'a> {
     pub(super) fn insert(&mut self, node: &'a Node) {
+        if matches!(node.kind, NodeKind::KotlinPackage | NodeKind::ScalaPackage) {
+            // A Scala file can contain multiple package clauses. In that case
+            // a file-wide package cannot identify its receiver types.
+            self.packages
+                .entry(&node.file_path)
+                .and_modify(|package| *package = None)
+                .or_insert(Some(&node.name));
+            return;
+        }
         if lang_from_path(&node.file_path) != "java" {
             return;
         }
         match node.kind {
             NodeKind::Package => {
-                self.packages.insert(&node.file_path, &node.name);
+                self.packages.insert(&node.file_path, Some(&node.name));
             }
             NodeKind::Use => self.imports.entry(&node.file_path).or_default().push(node),
             NodeKind::Method | NodeKind::AbstractMethod => {
@@ -187,7 +196,11 @@ impl<'a> JavaIndex<'a> {
     }
 
     fn package(&self, file: &str) -> &str {
-        self.packages.get(file).copied().unwrap_or_default()
+        self.packages
+            .get(file)
+            .copied()
+            .flatten()
+            .unwrap_or_default()
     }
 
     fn hierarchy(&self, owner: &Node) -> Option<&Hierarchy> {
@@ -251,11 +264,11 @@ impl<'a> ReferenceResolver<'a> {
         })
     }
 
-    /// A call whose receiver type is declared in another JVM language, such as
-    /// a Kotlin class called from Java, rewritten as the `Type::method` form
-    /// that qualified matching resolves. Receivers of unindexed library types
-    /// get no rewrite and stay unresolved.
-    pub(super) fn java_call_on_jvm_type(&self, reference: &UnresolvedRef) -> Option<UnresolvedRef> {
+    /// Resolve calls to a Kotlin or Scala receiver visible in the Java file.
+    pub(super) fn resolve_java_call_on_jvm_type(
+        &self,
+        reference: &UnresolvedRef,
+    ) -> Option<ResolvedRef> {
         let raw = &reference.reference_name;
         let name = simple_ref_name(raw);
         let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
@@ -274,16 +287,28 @@ impl<'a> ReferenceResolver<'a> {
         if self.java_type(owner, &ty).is_some() {
             return None;
         }
-        let leaf = ty.rsplit('.').next()?;
-        let foreign = self.name_cache.get(leaf)?.iter().any(|node| {
+        let receiver = self.java_type_in_scope(owner, &ty, |node| {
             matches!(
                 node.kind,
                 NodeKind::Class | NodeKind::InnerClass | NodeKind::Interface | NodeKind::Enum
             ) && matches!(lang_from_path(&node.file_path), "kotlin" | "scala")
-        });
-        foreign.then(|| UnresolvedRef {
-            reference_name: format!("{leaf}::{name}"),
-            ..reference.clone()
+                && !matches!(self.java.packages.get(node.file_path.as_str()), Some(None))
+        })?;
+        let qualified_name = format!("{}::{name}", receiver.qualified_name);
+        let target = unique(
+            self.qualified_name_cache
+                .get(qualified_name.as_str())?
+                .iter()
+                .copied()
+                .filter(|node| {
+                    node.file_path == receiver.file_path && self.is_candidate(reference, node)
+                }),
+        )?;
+        Some(ResolvedRef {
+            original: reference.clone(),
+            target_node_id: target.id.clone(),
+            confidence: 0.95,
+            resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
         })
     }
 
@@ -427,6 +452,17 @@ impl<'a> ReferenceResolver<'a> {
     }
 
     fn java_type(&self, context: &Node, spelling: &str) -> Option<&'a Node> {
+        self.java_type_in_scope(context, spelling, |node| {
+            self.java.types.contains_key(node.id.as_str())
+        })
+    }
+
+    fn java_type_in_scope(
+        &self,
+        context: &Node,
+        spelling: &str,
+        is_receiver_type: impl Fn(&Node) -> bool + Clone,
+    ) -> Option<&'a Node> {
         let (head, suffix) = spelling.split_once('.').unwrap_or((spelling, ""));
         let leaf = spelling.rsplit('.').next()?;
         let candidates = self
@@ -434,7 +470,7 @@ impl<'a> ReferenceResolver<'a> {
             .get(leaf)?
             .iter()
             .copied()
-            .filter(|node| self.java.types.contains_key(node.id.as_str()));
+            .filter(|node| is_receiver_type(node));
         let source_name = |node: &Node| qualified_name_without_file_prefix(node).replace("::", ".");
         let matches_full = |node: &Node, path: &str| {
             let package = self.java.package(&node.file_path);
