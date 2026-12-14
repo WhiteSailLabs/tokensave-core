@@ -1037,7 +1037,7 @@ impl Database {
         collect_rows(&mut rows, row_to_node, "get_nodes_filtered").await
     }
 
-    /// Every node, without the two columns resolution never reads (#306).
+    /// Every node, with declaration text only where the resolver reads it (#306).
     ///
     /// `docstring` and `signature` are unbounded TEXT — an extractor stores a
     /// `const`'s whole initializer in `signature`, which #362 found reaching
@@ -1070,6 +1070,10 @@ impl Database {
     /// walks inheritance clauses and matches call-site argument labels against
     /// parameter lists. The Swift extractor caps them at
     /// `MAX_DECL_SIGNATURE_CHARS`, so these rows stay bounded as well.
+    /// Java type and method signatures supply superclass and interface names,
+    /// overload parameter lists, and the return type of chained calls. A Java
+    /// field stores its whole declaration, initializer included; each row
+    /// keeps only the named declarator's type and private modifier for resolution.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1087,6 +1091,12 @@ impl Database {
                          WHEN file_path LIKE '%.swift'
                               AND kind IN ('class', 'struct', 'enum', 'interface', 'extension',
                                            'function', 'method', 'constructor')
+                         THEN signature
+                         WHEN file_path LIKE '%.java'
+                              AND kind IN ('class', 'inner_class', 'interface', 'enum',
+                                           'method', 'abstract_method')
+                         THEN signature
+                         WHEN file_path LIKE '%.java' AND kind = 'field'
                          THEN signature END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
@@ -1098,7 +1108,12 @@ impl Database {
                 operation: "get_all_nodes_for_resolution".to_string(),
             })?;
 
-        collect_rows(&mut rows, row_to_node, "get_all_nodes_for_resolution").await
+        collect_rows(
+            &mut rows,
+            row_to_resolution_node,
+            "get_all_nodes_for_resolution",
+        )
+        .await
     }
 
     /// The identifying fields of a file's nodes, for the incremental-resolution
@@ -1135,6 +1150,36 @@ impl Database {
                 qualified_name: row.get::<String>(2).unwrap_or_default(),
             });
         }
+        Ok(out)
+    }
+
+    /// The sorted Java resolution surface of a file's stored nodes; compare it
+    /// with [`crate::extraction::java_calls::surface`] of the re-extracted ones.
+    pub(crate) async fn java_surface_by_file(&self, file_path: &str) -> Result<Vec<String>> {
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT kind, qualified_name, signature FROM nodes WHERE file_path = ?1",
+                params![file_path],
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query Java declarations: {e}"),
+                operation: "java_surface_by_file".to_string(),
+            })?;
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next().await {
+            let Ok(kind) = row.get::<String>(0).unwrap_or_default().parse::<NodeKind>() else {
+                continue;
+            };
+            let signature = row.get::<Option<String>>(2).ok().flatten();
+            out.extend(crate::extraction::java_calls::surface_key(
+                &kind,
+                &row.get::<String>(1).unwrap_or_default(),
+                signature.as_deref(),
+            ));
+        }
+        out.sort_unstable();
         Ok(out)
     }
 
@@ -1236,4 +1281,21 @@ impl Database {
                 operation: "delete_nodes_by_file".to_string(),
             })
     }
+}
+
+/// [`row_to_node`] for the resolution load: compact Java field declarations.
+fn row_to_resolution_node(row: &libsql::Row) -> std::result::Result<Node, libsql::Error> {
+    let mut node = row_to_node(row)?;
+    // GDScript and C# fields also carry signatures here, in their own syntax.
+    if node.kind == NodeKind::Field
+        && std::path::Path::new(&node.file_path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("java"))
+    {
+        node.signature = node.signature.as_deref().and_then(|signature| {
+            crate::extraction::java_calls::field_declaration(signature, &node.name)
+                .map(|field| field.signature(&node.name))
+        });
+    }
+    Ok(node)
 }

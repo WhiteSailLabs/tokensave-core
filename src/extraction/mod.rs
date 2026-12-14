@@ -142,6 +142,7 @@ pub use c_extractor::CExtractor;
 pub use cpp_extractor::CppExtractor;
 pub use csharp_extractor::CSharpExtractor;
 pub use go_extractor::GoExtractor;
+pub(crate) mod java_calls;
 pub use java_extractor::JavaExtractor;
 pub(crate) use java_extractor::JAVA_LOCAL_CALL_REF_PREFIX;
 pub use kotlin_extractor::KotlinExtractor;

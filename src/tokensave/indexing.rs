@@ -7,6 +7,7 @@ use crate::profile::{IndexPhase, SyncPhase};
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
+const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -1006,6 +1007,13 @@ impl TokenSave {
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
                 .await?;
         }
+        // A full index leaves no rows without call evidence, even for the
+        // files it skipped.
+        if self.registry.extractor_for_language("java").is_some() {
+            self.db
+                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
+                .await?;
+        }
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
@@ -1057,6 +1065,22 @@ impl TokenSave {
                 eprintln!("[tokensave] failed to load config to record indexed version: {e}");
             }
         }
+    }
+
+    /// Records whether re-extracting (or removing, with no `new_nodes`) a Java
+    /// file changed the declarations Java call resolution reads. Must run
+    /// before the file's stored nodes are deleted.
+    async fn touch_java_surface(
+        &self,
+        touched: &mut TouchedSet,
+        path: &str,
+        new_nodes: &[Node],
+    ) -> Result<()> {
+        if crate::extraction::java_calls::is_java_path(path) {
+            let old = self.db.java_surface_by_file(path).await?;
+            touched.touch_java_surface(&old, &crate::extraction::java_calls::surface(new_nodes));
+        }
+        Ok(())
     }
 
     /// Performs an incremental sync: detects changed, new, and removed files
@@ -1481,15 +1505,21 @@ impl TokenSave {
                 {
                     touched.touch_file(&path);
                     touched.touch_nodes(&self.db.touched_nodes_by_file(&path).await?);
+                    self.touch_java_surface(&mut touched, &path, &[]).await?;
                     self.db.delete_file(&path).await?;
                     continue;
                 }
                 existing.push(path);
             } else {
+                // Mirror the removal branch of the full sync, so references
+                // that resolved through the removed declarations are retried.
+                touched.touch_file(&path);
+                let old = self.db.touched_nodes_by_file(&path).await?;
                 if is_ruby_template(&path) {
-                    let old = self.db.touched_nodes_by_file(&path).await?;
                     ruby_changed |= template_changes_reopenings(&path, &old, &[]);
                 }
+                touched.touch_nodes(&old);
+                self.touch_java_surface(&mut touched, &path, &[]).await?;
                 self.db.delete_file(&path).await?;
             }
         }
@@ -1501,6 +1531,8 @@ impl TokenSave {
         for record in self.artifact_file_records(&artifacts)? {
             touched.touch_file(&record.path);
             touched.touch_nodes(&self.db.touched_nodes_by_file(&record.path).await?);
+            self.touch_java_surface(&mut touched, &record.path, &[])
+                .await?;
             self.db.delete_file(&record.path).await?;
             self.db.upsert_file(&record).await?;
         }
@@ -1545,6 +1577,8 @@ impl TokenSave {
             ruby_changed |= template_changes_reopenings(&file_path, &old_nodes, &result.nodes);
             touched.touch_nodes(&old_nodes);
             touched.touch_nodes(&node_touch_records(&result.nodes));
+            self.touch_java_surface(&mut touched, &file_path, &result.nodes)
+                .await?;
             self.db.delete_nodes_by_file(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
@@ -1829,6 +1863,19 @@ impl TokenSave {
                 .get_metadata(RAILS_ROUTE_REFERENCES_METADATA)
                 .await?
                 .is_none();
+        let backfill_java = self.registry.extractor_for_language("java").is_some()
+            && self
+                .db
+                .get_metadata(JAVA_CALL_EVIDENCE_METADATA)
+                .await?
+                .is_none();
+        let legacy_java = |path: &str| {
+            backfill_java
+                && crate::extraction::java_calls::is_java_path(path)
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+        };
 
         let detection_fingerprint = format!(
             "v2:{:?}:{:?}",
@@ -1868,6 +1915,7 @@ impl TokenSave {
                 Some(record) => {
                     if dispatch_changed
                         || branch_transition
+                        || legacy_java(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -1941,6 +1989,7 @@ impl TokenSave {
                     if !dispatch_changed
                         && record.content_hash == *new_hash
                         && !(detection_changed && detection_can_change(path))
+                        && !legacy_java(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2057,6 +2106,7 @@ impl TokenSave {
             let old_nodes = self.db.touched_nodes_by_file(path).await?;
             ruby_changed |= template_changes_reopenings(path, &old_nodes, &[]);
             touched.touch_nodes(&old_nodes);
+            self.touch_java_surface(&mut touched, path, &[]).await?;
             self.db.delete_file(path).await?;
         }
 
@@ -2077,6 +2127,8 @@ impl TokenSave {
                 touched.touch_file(&record.path);
                 let old_nodes = self.db.touched_nodes_by_file(&record.path).await?;
                 touched.touch_nodes(&old_nodes);
+                self.touch_java_surface(&mut touched, &record.path, &[])
+                    .await?;
                 self.db.delete_file(&record.path).await?;
             }
             self.db.upsert_file(&record).await?;
@@ -2136,6 +2188,8 @@ impl TokenSave {
             ruby_changed |= template_changes_reopenings(&file_path, &old_nodes, &result.nodes);
             touched.touch_nodes(&old_nodes);
             touched.touch_nodes(&node_touch_records(&result.nodes));
+            self.touch_java_surface(&mut touched, &file_path, &result.nodes)
+                .await?;
             self.db.delete_nodes_by_file(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
@@ -2288,6 +2342,13 @@ impl TokenSave {
         if backfill_routes {
             self.db
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
+                .await?;
+        }
+        // Likewise for the Java backfill: a skipped file keeps its old rows,
+        // which resolve through the evidence-free path.
+        if backfill_java {
+            self.db
+                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
                 .await?;
         }
 

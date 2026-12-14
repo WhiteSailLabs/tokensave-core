@@ -120,6 +120,7 @@ pub struct TouchedSet {
     files: HashSet<String>,
     names: HashSet<String>,
     csharp_changed: bool,
+    java_changed: bool,
 }
 
 impl TouchedSet {
@@ -133,6 +134,14 @@ impl TouchedSet {
     pub fn touch_file(&mut self, path: &str) {
         self.files.insert(path.to_string());
         self.csharp_changed |= super::resolver::is_csharp(path);
+    }
+
+    /// Records a Java file's resolution surface before and after this sync
+    /// (empty for a file that is gone). When they differ, every Java call is
+    /// re-attempted: a superclass, interface, return type or field type can
+    /// rebind calls in files that name none of the changed declarations.
+    pub(crate) fn touch_java_surface(&mut self, old: &[String], new: &[String]) {
+        self.java_changed |= old != new;
     }
 
     /// Records nodes that were inserted or deleted this sync.
@@ -160,6 +169,9 @@ impl TouchedSet {
     /// added or removed (#647).
     pub fn needs_resolve(&self, file_path: &str, reference_name: &str) -> bool {
         self.files.contains(file_path)
+            // A superclass, return type or field type can change in a file
+            // that contributes neither the receiver name nor the final method.
+            || (self.java_changed && super::resolver::lang_from_path(file_path) == "java")
             || self.names.contains(reference_name)
             || self.names.contains(super::simple_ref_name(reference_name))
             || (self.csharp_changed
@@ -205,4 +217,42 @@ pub fn index_keys_for_test(nodes: &[Node]) -> HashSet<String> {
         index_keys(&TouchedNode::from(node), &mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod java_surface_tests {
+    use super::TouchedSet;
+    use crate::extraction::java_calls::surface;
+    use crate::extraction::{JavaExtractor, LanguageExtractor};
+
+    fn java_surface(source: &str) -> Vec<String> {
+        surface(&JavaExtractor.extract("src/A.java", source).nodes)
+    }
+
+    #[test]
+    fn a_body_edit_keeps_other_java_references_settled() {
+        let before = java_surface("class A extends B { int run() { return 1; } }");
+        let edited = java_surface("class A extends B {\n  int run() { return 2 + 3; }\n}");
+        let mut touched = TouchedSet::new();
+        touched.touch_java_surface(&before, &edited);
+        assert!(!touched.needs_resolve("src/C.java", "<java-call:x>::b.unrelated"));
+    }
+
+    #[test]
+    fn a_declaration_edit_reattempts_every_java_reference() {
+        for changed in [
+            "class A extends C { int run() { return 1; } }",
+            "class A extends B { long run() { return 1; } }",
+            "class A extends B { int run() { return 1; } Other field; }",
+        ] {
+            let before = java_surface("class A extends B { int run() { return 1; } }");
+            let mut touched = TouchedSet::new();
+            touched.touch_java_surface(&before, &java_surface(changed));
+            assert!(
+                touched.needs_resolve("src/C.java", "<java-call:x>::b.unrelated"),
+                "{changed}"
+            );
+            assert!(!touched.needs_resolve("src/c.py", "b.unrelated"));
+        }
+    }
 }
