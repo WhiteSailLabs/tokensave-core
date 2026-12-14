@@ -678,12 +678,26 @@ impl JavaExtractor {
             });
         }
 
+        Self::extract_super_interfaces(state, node, &id);
+
         // Extract enum constants from the enum_body.
-        state.node_stack.push((name, id));
-        if let Some(body) = node.child_by_field_name("body") {
+        let body = node.child_by_field_name("body");
+        state.node_stack.push((name.clone(), id.clone()));
+        if let Some(body) = body {
             Self::extract_enum_constants(state, body);
         }
         state.node_stack.pop();
+
+        // Fields, constructors, methods and nested types follow the constants
+        // in `enum_body_declarations`, and are members like a class's.
+        let declarations = body.and_then(|body| {
+            let mut cursor = body.walk();
+            let found = body
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "enum_body_declarations");
+            found
+        });
+        Self::visit_class_body(state, name, id, declarations);
     }
 
     /// Extract enum constants from an `enum_body` node.
