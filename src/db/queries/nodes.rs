@@ -1286,7 +1286,12 @@ impl Database {
 /// [`row_to_node`] for the resolution load: compact Java field declarations.
 fn row_to_resolution_node(row: &libsql::Row) -> std::result::Result<Node, libsql::Error> {
     let mut node = row_to_node(row)?;
-    if node.kind == NodeKind::Field {
+    // GDScript and C# fields also carry signatures here, in their own syntax.
+    if node.kind == NodeKind::Field
+        && std::path::Path::new(&node.file_path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("java"))
+    {
         node.signature = node.signature.as_deref().and_then(|signature| {
             crate::extraction::java_calls::field_declaration(signature, &node.name)
                 .map(|field| field.signature(&node.name))

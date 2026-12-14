@@ -775,7 +775,7 @@ impl TokenSave {
             let d = crate::language_detection::statistics() - detection_before;
             on_verbose(&format!("automatic language detection: {} examined, {} shebang, {} content, {} unsupported, {} cache hits, {:.3}ms (process-local counters)", d.examined, d.shebang, d.content, d.unsupported, d.cache_hits, d.micros as f64 / 1000.0));
         }
-        let (extractions, skipped) = extract_files_isolated(
+        let (extractions, _skipped) = extract_files_isolated(
             &project_root,
             registry,
             files.clone(),
@@ -1007,11 +1007,9 @@ impl TokenSave {
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
                 .await?;
         }
-        if self.registry.extractor_for_language("java").is_some()
-            && !skipped
-                .iter()
-                .any(|(path, _)| crate::extraction::java_calls::is_java_path(path))
-        {
+        // A full index leaves no rows without call evidence, even for the
+        // files it skipped.
+        if self.registry.extractor_for_language("java").is_some() {
             self.db
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
                 .await?;
@@ -2341,11 +2339,9 @@ impl TokenSave {
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
                 .await?;
         }
-        if backfill_java
-            && !skipped
-                .iter()
-                .any(|(path, _)| crate::extraction::java_calls::is_java_path(path))
-        {
+        // Likewise for the Java backfill: a skipped file keeps its old rows,
+        // which resolve through the evidence-free path.
+        if backfill_java {
             self.db
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
                 .await?;

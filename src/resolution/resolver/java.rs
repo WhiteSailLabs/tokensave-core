@@ -118,6 +118,22 @@ impl Hierarchy {
         let Some(signature) = &node.signature else {
             return Self::default();
         };
+        // An anonymous class `new Base(args) { ... }` extends or implements
+        // Base; `java_superclass` admits it only if it is a class.
+        if let Some(creation) = signature.strip_prefix("new ") {
+            let base = creation
+                .split(['(', '<', '{'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if base.is_empty() {
+                return Self::default();
+            }
+            return Self {
+                superclass: Some(base.to_string()),
+                interfaces: vec![base.to_string()],
+            };
+        }
         let source = format!("{signature} {{}}");
         parse_declaration(&source, |declaration| {
             let mut hierarchy = Self::default();
@@ -203,7 +219,7 @@ impl<'a> ReferenceResolver<'a> {
         let raw = &reference.reference_name;
         let name = simple_ref_name(raw);
         let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
-        let owner = self.java_enclosing_type(caller)?;
+        let owner = self.java_call_owner(caller)?;
         let target = if let Some(call) = Invocation::decode(raw) {
             self.java_invocation_target(owner, name, &call)?
         } else {
@@ -235,24 +251,93 @@ impl<'a> ReferenceResolver<'a> {
         })
     }
 
-    fn java_enclosing_type(&self, node: &Node) -> Option<&'a Node> {
-        if let Some(parent) = node
-            .parent_id
-            .as_deref()
-            .and_then(|id| self.node_id_cache.get(id))
-        {
-            if self.java.types.contains_key(parent.id.as_str()) {
-                return Some(parent);
-            }
+    /// A call whose receiver type is declared in another JVM language, such as
+    /// a Kotlin class called from Java, rewritten as the `Type::method` form
+    /// that qualified matching resolves. Receivers of unindexed library types
+    /// get no rewrite and stay unresolved.
+    pub(super) fn java_call_on_jvm_type(&self, reference: &UnresolvedRef) -> Option<UnresolvedRef> {
+        let raw = &reference.reference_name;
+        let name = simple_ref_name(raw);
+        let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
+        let owner = self.java_call_owner(caller)?;
+        let ty = match Invocation::decode(raw) {
+            Some(Invocation {
+                receiver: Receiver::Value(ty) | Receiver::Type(ty),
+                ..
+            }) => ty,
+            Some(_) => return None,
+            None => raw
+                .rsplit_once("::")
+                .or_else(|| raw.rsplit_once('.'))
+                .map(|(ty, _)| ty.to_string())?,
+        };
+        if self.java_type(owner, &ty).is_some() {
+            return None;
         }
-        let (owner, _) = node.qualified_name.rsplit_once("::")?;
-        unique(
-            self.qualified_name_cache
-                .get(owner)?
-                .iter()
-                .copied()
-                .filter(|candidate| self.java.types.contains_key(candidate.id.as_str())),
-        )
+        let leaf = ty.rsplit('.').next()?;
+        let foreign = self.name_cache.get(leaf)?.iter().any(|node| {
+            matches!(
+                node.kind,
+                NodeKind::Class | NodeKind::InnerClass | NodeKind::Interface | NodeKind::Enum
+            ) && matches!(lang_from_path(&node.file_path), "kotlin" | "scala")
+        });
+        foreign.then(|| UnresolvedRef {
+            reference_name: format!("{leaf}::{name}"),
+            ..reference.clone()
+        })
+    }
+
+    /// The type whose members a call in `caller` sees: the caller itself for
+    /// an anonymous class's field initializers and initializer blocks.
+    fn java_call_owner(&self, caller: &'a Node) -> Option<&'a Node> {
+        if self.java.types.contains_key(caller.id.as_str()) {
+            return Some(caller);
+        }
+        self.java_enclosing_type(caller)
+    }
+
+    fn java_enclosing_type(&self, node: &Node) -> Option<&'a Node> {
+        // A local or anonymous class is parented by the method declaring it.
+        let mut parent = node.parent_id.as_deref();
+        for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
+            let Some(candidate) = parent.and_then(|id| self.node_id_cache.get(id)) else {
+                break;
+            };
+            if self.java.types.contains_key(candidate.id.as_str()) {
+                return Some(candidate);
+            }
+            if !matches!(
+                candidate.kind,
+                NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock
+            ) {
+                break;
+            }
+            parent = candidate.parent_id.as_deref();
+        }
+        let mut name = node.qualified_name.as_str();
+        for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
+            let (owner, _) = name.rsplit_once("::")?;
+            let named = self.qualified_name_cache.get(owner)?;
+            if let Some(found) = unique(
+                named
+                    .iter()
+                    .copied()
+                    .filter(|candidate| self.java.types.contains_key(candidate.id.as_str())),
+            ) {
+                return Some(found);
+            }
+            // Climb past the method declaring a local or anonymous class.
+            if !named.iter().any(|candidate| {
+                matches!(
+                    candidate.kind,
+                    NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock
+                )
+            }) {
+                return None;
+            }
+            name = owner;
+        }
+        None
     }
 
     /// The outermost type around `node`: Java grants private access anywhere
@@ -291,8 +376,13 @@ impl<'a> ReferenceResolver<'a> {
         let mut visited = HashSet::new();
         let mut pending = vec![scope];
         while let Some(owner) = pending.pop() {
-            if !visited.insert(owner.id.as_str()) || visited.len() > super::MAX_SCOPE_OWNER_DEPTH {
-                return None;
+            // A shared interface is pushed once per path to it; past the cap
+            // the search gives up on deeper types.
+            if visited.len() >= super::MAX_SCOPE_OWNER_DEPTH {
+                break;
+            }
+            if !visited.insert(owner.id.as_str()) {
+                continue;
             }
             for node in named.iter().copied().filter(|node| {
                 node.kind == NodeKind::Field
@@ -568,8 +658,10 @@ impl<'a> ReferenceResolver<'a> {
         let mut interfaces = Vec::new();
         let caller_top = self.java_top_level(caller).id.as_str();
         while let Some(owner) = next {
-            if !visited.insert(owner.id.as_str()) || visited.len() > super::MAX_SCOPE_OWNER_DEPTH {
-                return None;
+            // Stop at a cycle or at the cap, keeping the candidates found so
+            // far: those of the nearest types take precedence anyway.
+            if visited.len() >= super::MAX_SCOPE_OWNER_DEPTH || !visited.insert(owner.id.as_str()) {
+                break;
             }
             let mut declared_here = HashSet::new();
             for node in named.iter().copied().filter(|node| {

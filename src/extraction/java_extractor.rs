@@ -406,9 +406,25 @@ impl JavaExtractor {
             state.body_class_methods = Some(Self::body_class_methods(state, body, id.clone()));
         }
 
+        let anonymous = state
+            .body_class_scope
+            .as_deref()
+            .is_some_and(|scope| scope.starts_with("<anonymous>@"))
+            .then(|| id.clone());
         state.node_stack.push((name, id));
         state.class_depth += 1;
         if let Some(body) = body {
+            // `extract_call_sites` skips an anonymous class body, and the
+            // member visitors record no calls for field initializers or
+            // initializer blocks: the anonymous class owns those calls.
+            if let Some(id) = anonymous {
+                let mut cursor = body.walk();
+                for member in body.named_children(&mut cursor) {
+                    if matches!(member.kind(), "field_declaration" | "block") {
+                        Self::extract_call_sites(state, member, &id);
+                    }
+                }
+            }
             Self::visit_children(state, body);
         }
         state.class_depth -= 1;

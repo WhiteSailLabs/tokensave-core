@@ -965,3 +965,120 @@ class Calls {
         );
     }
 }
+
+/// The resolution load compacts Java field declarations only: GDScript fields
+/// keep the signature their receiver typing reads.
+#[tokio::test]
+async fn gdscript_field_receivers_keep_their_signatures() {
+    let (_dir, ts) = index_files(&[
+        ("repo.gd", "class_name Repo\n\nfunc save():\n\tpass\n"),
+        ("other.gd", "class_name Other\n\nfunc save():\n\tpass\n"),
+        ("holder.gd", "class_name Holder\n\nvar repo: Repo\n"),
+        (
+            "user.gd",
+            "extends Node\n\nvar holder: Holder\n\nfunc run():\n\tholder.repo.save()\n",
+        ),
+        ("src/probe/Anchor.java", "package probe; class Anchor {}"),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let save = nodes
+        .iter()
+        .find(|n| n.name == "save" && n.file_path == "repo.gd")
+        .expect("Repo.save");
+    let callers = caller_qualified_names(&ts, save).await;
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert!(callers[0].ends_with("run"), "{callers:?}");
+}
+
+/// A Java call on a Kotlin type still resolves by its qualified name, while a
+/// same-named Java method gains no caller.
+#[tokio::test]
+async fn java_call_on_kotlin_receiver_resolves() {
+    let (_dir, ts) = index_files(&[
+        (
+            "src/probe/KotlinRepo.kt",
+            "package probe\n\nclass KotlinRepo {\n    fun load() {}\n}\n",
+        ),
+        (
+            "src/probe/User.java",
+            "package probe;\nclass Decoy { void load() {} }\n\
+             class User { void run(KotlinRepo repo) { repo.load(); } }\n",
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let load = nodes
+        .iter()
+        .find(|n| n.name == "load" && n.file_path.ends_with(".kt"))
+        .expect("KotlinRepo.load");
+    let run = find_method(&nodes, "::User::run").qualified_name.clone();
+    assert_eq!(caller_qualified_names(&ts, load).await, vec![run]);
+    let decoy = find_method(&nodes, "::Decoy::load");
+    assert!(caller_qualified_names(&ts, decoy).await.is_empty());
+}
+
+/// Anonymous classes: initializer calls are recorded, their supertype is the
+/// created type, and they keep private access to the enclosing type.
+#[tokio::test]
+async fn java_anonymous_class_initializers_supertype_and_outer_access() {
+    let (_dir, ts) = index_files(&[(
+        "src/probe/Outer.java",
+        r#"package probe;
+class Repo { void save() {} }
+class Decoy { void save() {} Repo create() { return null; } void init() {} }
+class Factory { Repo create() { return null; } }
+class Base {
+    protected Repo repo;
+    void init() {}
+}
+class Outer {
+    private Factory factory;
+    private void helper() {}
+    void m() {
+        new Base() {
+            Repo r = factory.create();
+            { this.init(); }
+            void run() {
+                Outer.this.helper();
+                repo.save();
+            }
+        };
+    }
+}
+"#,
+    )])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let anonymous_caller = |names: Vec<String>| {
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].contains("<anonymous>"), "{names:?}");
+    };
+    anonymous_caller(caller_qualified_names(&ts, find_method(&nodes, "::Factory::create")).await);
+    anonymous_caller(caller_qualified_names(&ts, find_method(&nodes, "::Base::init")).await);
+    anonymous_caller(caller_qualified_names(&ts, find_method(&nodes, "::Outer::helper")).await);
+    anonymous_caller(caller_qualified_names(&ts, find_method(&nodes, "::Repo::save")).await);
+    for decoy in ["::Decoy::save", "::Decoy::create", "::Decoy::init"] {
+        assert!(caller_qualified_names(&ts, find_method(&nodes, decoy))
+            .await
+            .is_empty());
+    }
+}
+
+/// A method declared on the receiver resolves however deep its hierarchy.
+#[tokio::test]
+async fn java_method_on_receiver_with_a_deep_hierarchy() {
+    let mut source = String::from("package probe;\nclass C0 extends C1 { void ping() {} }\n");
+    for level in 1..20 {
+        source.push_str(&format!("class C{level} extends C{} {{}}\n", level + 1));
+    }
+    source.push_str("class C20 {}\nclass Decoy { void ping() {} }\n");
+    source.push_str("class User { void run(C0 c) { c.ping(); } }\n");
+    let (_dir, ts) = index_files(&[("src/probe/Deep.java", &source)]).await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let run = find_method(&nodes, "::User::run").qualified_name.clone();
+    assert_eq!(
+        caller_qualified_names(&ts, find_method(&nodes, "::C0::ping")).await,
+        vec![run]
+    );
+}

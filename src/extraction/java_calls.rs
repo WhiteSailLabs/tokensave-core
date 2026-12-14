@@ -47,6 +47,12 @@ pub(crate) fn has_modifier(declaration: Node<'_>, name: &str) -> bool {
 /// builder chain would grow quadratically in storage.
 pub(crate) const MAX_CHAIN_DEPTH: usize = 8;
 
+/// Upper bound on an encoded reference name. Hosts read `reference_name`
+/// as call-site text and may refuse longer names (tokensave-mcp's
+/// vulnerability evidence scan stops at 512 bytes), so longer evidence is
+/// dropped rather than stored.
+pub(crate) const MAX_ENCODED_REFERENCE: usize = 512;
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Receiver {
     Enclosing,
@@ -69,13 +75,15 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
-    /// Prefixes `spelling` with this evidence. Should serialization fail, the
-    /// bare spelling is kept and resolves as a reference without evidence.
+    /// Prefixes `spelling` with this evidence. Should serialization fail, or
+    /// the result exceed [`MAX_ENCODED_REFERENCE`], the bare spelling is kept
+    /// and resolves as a reference without evidence.
     pub fn encode(&self, spelling: &str) -> String {
-        serde_json::to_string(self).map_or_else(
-            |_| spelling.to_string(),
-            |evidence| format!("{PREFIX}{evidence}>::{spelling}"),
-        )
+        serde_json::to_string(self)
+            .ok()
+            .map(|evidence| format!("{PREFIX}{evidence}>::{spelling}"))
+            .filter(|encoded| encoded.len() <= MAX_ENCODED_REFERENCE)
+            .unwrap_or_else(|| spelling.to_string())
     }
 
     pub fn decode(reference: &str) -> Option<Self> {
@@ -269,7 +277,24 @@ fn field_header(declaration: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::field_header;
+    use super::{field_header, spelling, Invocation, Receiver, MAX_ENCODED_REFERENCE};
+
+    #[test]
+    fn oversized_evidence_keeps_the_bare_spelling() {
+        let small = Invocation {
+            receiver: Receiver::Value("Repo".into()),
+            arguments: vec![None],
+        };
+        let encoded = small.encode("repo.save");
+        assert_ne!(encoded, "repo.save");
+        assert_eq!(spelling(&encoded), "repo.save");
+
+        let large = Invocation {
+            receiver: Receiver::Value("R".repeat(MAX_ENCODED_REFERENCE)),
+            arguments: vec![],
+        };
+        assert_eq!(large.encode("repo.save"), "repo.save");
+    }
 
     #[test]
     fn field_header_stops_at_the_initializer() {
