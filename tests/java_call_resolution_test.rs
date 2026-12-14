@@ -806,3 +806,28 @@ async fn java_field_type_change_rebinds_calls_in_other_files() {
     assert!(caller_qualified_names(&ts, first).await.is_empty());
     assert_eq!(caller_qualified_names(&ts, second).await, vec![caller]);
 }
+
+#[tokio::test]
+async fn java_field_type_survives_long_annotations_and_initializers() {
+    let annotation = format!("@Doc(text = \"{}\")", "a = b ".repeat(200));
+    let initializer = format!("new Repo(\"{}\")", "x".repeat(5_000));
+    let base = format!(
+        "package probe;\nclass Repo {{ Repo(String s) {{}}\n void save() {{}} }}\n\
+         @interface Doc {{ String text(); }}\n\
+         class Base {{ {annotation} protected Repo repo = {initializer}, spare; }}\n"
+    );
+    let (_dir, ts) = index_files(&[
+        ("src/probe/Base.java", base.as_str()),
+        (
+            "src/probe/User.java",
+            "package probe; class User extends Base { void run() { repo.save(); spare.save(); } }",
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let save = find_method(&nodes, "::Repo::save");
+    assert_eq!(
+        caller_qualified_names(&ts, save).await,
+        vec![find_method(&nodes, "::User::run").qualified_name.clone()]
+    );
+}

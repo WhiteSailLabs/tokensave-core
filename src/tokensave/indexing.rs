@@ -7,7 +7,7 @@ use crate::profile::{IndexPhase, SyncPhase};
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
-const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v2";
+const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v1";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {

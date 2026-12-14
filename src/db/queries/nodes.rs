@@ -1072,9 +1072,9 @@ impl Database {
     /// `MAX_DECL_SIGNATURE_CHARS`, so these rows stay bounded as well.
     /// Java type and method signatures supply superclass and interface names,
     /// overload parameter lists, and the return type of chained calls. A Java
-    /// field stores its whole declaration, initializer included, so only its
-    /// first 512 characters are loaded: the modifiers, type and name that
-    /// precede the initializer.
+    /// field stores its whole declaration, initializer included; each row
+    /// keeps only the modifiers, type and name before the initializer, so a
+    /// large constant is read once and dropped rather than kept resident.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1098,7 +1098,7 @@ impl Database {
                                            'method', 'abstract_method')
                          THEN signature
                          WHEN file_path LIKE '%.java' AND kind = 'field'
-                         THEN substr(signature, 1, 512) END AS signature,
+                         THEN signature END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
                 (),
@@ -1109,7 +1109,12 @@ impl Database {
                 operation: "get_all_nodes_for_resolution".to_string(),
             })?;
 
-        collect_rows(&mut rows, row_to_node, "get_all_nodes_for_resolution").await
+        collect_rows(
+            &mut rows,
+            row_to_resolution_node,
+            "get_all_nodes_for_resolution",
+        )
+        .await
     }
 
     /// The identifying fields of a file's nodes, for the incremental-resolution
@@ -1277,4 +1282,18 @@ impl Database {
                 operation: "delete_nodes_by_file".to_string(),
             })
     }
+}
+
+/// [`row_to_node`] for the resolution load: a Java field keeps only the part
+/// of its declaration that precedes the initializer.
+fn row_to_resolution_node(row: &libsql::Row) -> std::result::Result<Node, libsql::Error> {
+    let mut node = row_to_node(row)?;
+    if node.kind == NodeKind::Field {
+        if let Some(signature) = node.signature.as_mut() {
+            let header = crate::extraction::java_calls::field_header(signature).len();
+            signature.truncate(header);
+            signature.shrink_to_fit();
+        }
+    }
+    Ok(node)
 }

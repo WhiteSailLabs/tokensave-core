@@ -157,29 +157,19 @@ impl Method {
 }
 
 impl Field {
-    /// Parses the declared type of a field from its stored declaration, which
-    /// the resolution query truncates: only the type and declarators, which
-    /// precede the initializer, have to survive.
+    /// Parses the declared type of a field from its declaration, which the
+    /// resolution load cuts before the initializer. Every declarator of one
+    /// declaration shares its type, so the first one is enough.
     fn parse(node: &Node) -> Option<Self> {
-        let source = format!("class Holder {{ {}\n}}", node.signature.as_deref()?);
+        let source = format!("class Holder {{ {};\n}}", node.signature.as_deref()?);
         parse_declaration(&source, |class| {
             let body = class.child_by_field_name("body")?;
             let mut cursor = body.walk();
             let field = body
                 .named_children(&mut cursor)
                 .find(|child| child.kind() == "field_declaration")?;
-            let mut cursor = field.walk();
-            let declares =
-                field
-                    .children_by_field_name("declarator", &mut cursor)
-                    .any(|declarator| {
-                        declarator
-                            .child_by_field_name("name")
-                            .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-                            == Some(node.name.as_str())
-                    });
             let ty = field.child_by_field_name("type")?;
-            if !declares || ty.has_error() {
+            if ty.has_error() {
                 return None;
             }
             Some(Self {
