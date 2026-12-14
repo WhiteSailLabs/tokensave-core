@@ -169,3 +169,149 @@ async fn java_calls_inside_local_and_anonymous_classes_resolve_to_their_targets(
         assert_eq!(callers, vec![caller], "callers of {target}");
     }
 }
+
+/// Two anonymous classes whose declarations, and their `run()` overrides,
+/// share one physical line. Each `run()` calls a different target.
+const SAME_LINE_SRC: &str = r#"package probe;
+
+final class Targets {
+    static void first() {}
+    static void second() {}
+}
+
+final class Pair {
+    static Runnable[] pair() {
+        return new Runnable[] { new Runnable() { @Override public void run() { Targets.first(); } }, new Runnable() { @Override public void run() { Targets.second(); } } };
+    }
+}
+"#;
+
+const SAME_LINE_PATH: &str = "src/probe/Pair.java";
+
+/// Nodes of `kind` named `name`, ordered by column.
+fn by_column(nodes: &[Node], kind: NodeKind, name: &str) -> Vec<Node> {
+    let mut found: Vec<Node> = nodes
+        .iter()
+        .filter(|node| node.kind == kind && node.name == name)
+        .cloned()
+        .collect();
+    found.sort_by_key(|node| node.start_column);
+    found
+}
+
+/// Checks the graph of `SAME_LINE_SRC` and returns the IDs of the two
+/// anonymous classes and the two `run()` methods, left to right.
+async fn assert_same_line_anonymous_classes(ts: &TokenSave) -> Vec<String> {
+    let nodes = ts
+        .get_nodes_by_file(SAME_LINE_PATH)
+        .await
+        .expect("nodes of file");
+    let classes = by_column(&nodes, NodeKind::InnerClass, "<anonymous>");
+    let runs = by_column(&nodes, NodeKind::Method, "run");
+    assert_eq!(classes.len(), 2, "anonymous classes: {classes:#?}");
+    assert_eq!(runs.len(), 2, "run methods: {runs:#?}");
+    assert_ne!(classes[0].id, classes[1].id);
+    assert_ne!(runs[0].id, runs[1].id);
+    let line = classes[0].start_line;
+    assert!(
+        classes
+            .iter()
+            .chain(&runs)
+            .all(|node| node.start_line == line),
+        "fixture must keep both classes and both run() on one line"
+    );
+    assert!(classes[0].start_column < runs[0].start_column);
+    assert!(runs[0].start_column < classes[1].start_column);
+    assert!(classes[1].start_column < runs[1].start_column);
+
+    let pair = nodes
+        .iter()
+        .find(|node| node.kind == NodeKind::Method && node.name == "pair")
+        .expect("pair method");
+
+    // The database stores containment as `parent_id` rather than as
+    // `Contains` edges.
+    for (index, (class, run)) in classes.iter().zip(&runs).enumerate() {
+        assert_eq!(
+            class.parent_id.as_deref(),
+            Some(pair.id.as_str()),
+            "parent of class {index}"
+        );
+        assert_eq!(
+            run.parent_id.as_deref(),
+            Some(class.id.as_str()),
+            "parent of run {index}"
+        );
+    }
+
+    for (target, run) in [("first", &runs[0]), ("second", &runs[1])] {
+        let target = nodes
+            .iter()
+            .find(|node| node.kind == NodeKind::Method && node.name == target)
+            .unwrap_or_else(|| panic!("method {target} not found"));
+        let callers: Vec<String> = ts
+            .get_callers(&target.id, 1)
+            .await
+            .expect("callers")
+            .into_iter()
+            .map(|(node, _)| node.id)
+            .collect();
+        assert_eq!(callers, vec![run.id.clone()], "callers of {}", target.name);
+    }
+
+    classes
+        .iter()
+        .chain(&runs)
+        .map(|node| node.id.clone())
+        .collect()
+}
+
+#[test]
+fn java_anonymous_classes_on_one_line_get_distinct_ids() {
+    let result = JavaExtractor.extract(SAME_LINE_PATH, SAME_LINE_SRC);
+    let classes = by_column(&result.nodes, NodeKind::InnerClass, "<anonymous>");
+    let runs = by_column(&result.nodes, NodeKind::Method, "run");
+    assert_eq!(classes.len(), 2);
+    assert_eq!(runs.len(), 2);
+    assert_ne!(classes[0].id, classes[1].id);
+    assert_ne!(runs[0].id, runs[1].id);
+    for (class, run, call) in [
+        (&classes[0], &runs[0], "Targets.first"),
+        (&classes[1], &runs[1], "Targets.second"),
+    ] {
+        assert!(contains(&result, class, run));
+        assert!(
+            owns_call(&result, run, call),
+            "{call} must belong to its run"
+        );
+    }
+    assert!(!owns_call(&result, &runs[0], "Targets.second"));
+    assert!(!owns_call(&result, &runs[1], "Targets.first"));
+}
+
+#[tokio::test]
+async fn java_anonymous_classes_on_one_line_keep_their_calls_after_forced_sync() {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join(SAME_LINE_PATH);
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent dir");
+    fs::write(&path, SAME_LINE_SRC).expect("write fixture file");
+
+    let initial_ids = {
+        let ts = TokenSave::init(dir.path()).await.expect("init tokensave");
+        ts.sync().await.expect("sync tokensave");
+        assert_same_line_anonymous_classes(&ts).await
+    };
+
+    // The engine path behind `tokensave sync --force`: reopen the project,
+    // rebuilding a database whose migration fails, then run a full index.
+    let ts = TokenSave::open_rebuilding_failed_migration(dir.path())
+        .await
+        .expect("reopen tokensave");
+    ts.index_all().await.expect("forced full index");
+    let forced_ids = assert_same_line_anonymous_classes(&ts).await;
+
+    assert_eq!(
+        forced_ids, initial_ids,
+        "IDs must be stable across forced sync"
+    );
+}

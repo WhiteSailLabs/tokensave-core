@@ -28,6 +28,9 @@ struct ExtractionState {
     class_depth: usize,
     /// Track whether we are inside an interface (for abstract method detection).
     inside_interface: bool,
+    /// Position of the innermost enclosing anonymous class, set while its
+    /// body is visited. See [`ExtractionState::node_id`].
+    anonymous_scope: Option<String>,
 }
 
 impl ExtractionState {
@@ -47,6 +50,22 @@ impl ExtractionState {
             timestamp,
             class_depth: 0,
             inside_interface: false,
+            anonymous_scope: None,
+        }
+    }
+
+    /// Returns the ID of a declaration node.
+    ///
+    /// Inside an anonymous class, the name is prefixed with that class's
+    /// source position: two anonymous classes on one line share kind, name
+    /// and line, and so would their same-named members. Elsewhere this is
+    /// `generate_node_id` unchanged.
+    fn node_id(&self, kind: &NodeKind, name: &str, line: u32) -> String {
+        match &self.anonymous_scope {
+            Some(scope) => {
+                generate_node_id(&self.file_path, kind, &format!("{scope}::{name}"), line)
+            }
+            None => generate_node_id(&self.file_path, kind, name, line),
         }
     }
 
@@ -338,8 +357,13 @@ impl JavaExtractor {
     /// `<anonymous>` that holds the methods of its body.
     fn visit_anonymous_class(state: &mut ExtractionState, creation: TsNode<'_>, body: TsNode<'_>) {
         let name = "<anonymous>".to_string();
+        let position = creation.start_position();
+        let outer_scope = state
+            .anonymous_scope
+            .replace(format!("<anonymous>@{}:{}", position.row, position.column));
         let id = Self::push_class_node(state, creation, &name);
         Self::visit_class_body(state, name, id, Some(body));
+        state.anonymous_scope = outer_scope;
     }
 
     /// Visits the members of a class body with the class on the node stack.
@@ -427,7 +451,7 @@ impl JavaExtractor {
             NodeKind::Class
         };
 
-        let id = generate_node_id(&state.file_path, &kind, &name, start_line);
+        let id = state.node_id(&kind, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
@@ -485,7 +509,7 @@ impl JavaExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Interface, &name, start_line);
+        let id = state.node_id(&NodeKind::Interface, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
@@ -557,7 +581,7 @@ impl JavaExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Enum, &name, start_line);
+        let id = state.node_id(&NodeKind::Enum, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
@@ -634,7 +658,7 @@ impl JavaExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::EnumVariant, &name, start_line);
+        let id = state.node_id(&NodeKind::EnumVariant, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
@@ -691,7 +715,7 @@ impl JavaExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Annotation, &name, start_line);
+        let id = state.node_id(&NodeKind::Annotation, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
@@ -764,7 +788,7 @@ impl JavaExtractor {
             NodeKind::Method
         };
 
-        let id = generate_node_id(&state.file_path, &kind, &name, start_line);
+        let id = state.node_id(&kind, &name, start_line);
         let metrics = count_complexity(node, &JAVA_COMPLEXITY, &state.source);
 
         let graph_node = Node {
@@ -835,7 +859,7 @@ impl JavaExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Constructor, &name, start_line);
+        let id = state.node_id(&NodeKind::Constructor, &name, start_line);
         let metrics = count_complexity(node, &JAVA_COMPLEXITY, &state.source);
 
         let graph_node = Node {
@@ -915,12 +939,7 @@ impl JavaExtractor {
                     );
 
                     let qualified_name = format!("{}::{}", state.qualified_prefix(), field_name);
-                    let id = generate_node_id(
-                        &state.file_path,
-                        &NodeKind::Field,
-                        &field_name,
-                        start_line,
-                    );
+                    let id = state.node_id(&NodeKind::Field, &field_name, start_line);
 
                     let graph_node = Node {
                         id: id.clone(),
@@ -980,7 +999,7 @@ impl JavaExtractor {
         let end_column = node.end_position().column as u32;
         let name = format!("<static_init>:{start_line}");
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::InitBlock, &name, start_line);
+        let id = state.node_id(&NodeKind::InitBlock, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
@@ -1283,12 +1302,7 @@ impl JavaExtractor {
                     let start_column = child.start_position().column as u32;
                     let end_column = child.end_position().column as u32;
                     let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-                    let id = generate_node_id(
-                        &state.file_path,
-                        &NodeKind::GenericParam,
-                        name,
-                        start_line,
-                    );
+                    let id = state.node_id(&NodeKind::GenericParam, name, start_line);
 
                     let graph_node = Node {
                         id: id.clone(),
@@ -1376,12 +1390,7 @@ impl JavaExtractor {
                     let start_column = child.start_position().column as u32;
                     let end_column = child.end_position().column as u32;
                     let qualified_name = format!("{}::@{}", state.qualified_prefix(), annot_name);
-                    let id = generate_node_id(
-                        &state.file_path,
-                        &NodeKind::AnnotationUsage,
-                        &annot_name,
-                        start_line,
-                    );
+                    let id = state.node_id(&NodeKind::AnnotationUsage, &annot_name, start_line);
 
                     let graph_node = Node {
                         id: id.clone(),
