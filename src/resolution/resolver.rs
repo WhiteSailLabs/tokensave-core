@@ -1127,6 +1127,11 @@ impl<'a> ReferenceResolver<'a> {
             return self.try_qualified_match(uref);
         }
 
+        // The Java extractor handles method-local `this` calls without a name fallback.
+        if self.is_java_body_class_this(uref) {
+            return None;
+        }
+
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
         // `Type::method`, `Self::method`, C++ `Class::method`, PHP `A::b`).
         if uref.reference_name.contains("::") {
@@ -3092,6 +3097,48 @@ impl<'a> ReferenceResolver<'a> {
         score
     }
 
+    fn is_java_body_class_this(&self, uref: &UnresolvedRef) -> bool {
+        if uref.reference_kind != EdgeKind::Calls
+            || uref
+                .reference_name
+                .rsplit_once('.')
+                .map(|(receiver, _)| receiver)
+                != Some("this")
+            || lang_from_path(&uref.file_path) != "java"
+        {
+            return false;
+        }
+
+        let owner = self
+            .node_id_cache
+            .get(uref.from_node_id.as_str())
+            .and_then(|caller| caller.parent_id.as_deref())
+            .and_then(|id| self.node_id_cache.get(id));
+        let Some(mut owner) = owner.filter(|node| node.kind == NodeKind::InnerClass) else {
+            return false;
+        };
+
+        for _ in 0..MAX_SCOPE_OWNER_DEPTH {
+            let Some(parent) = owner
+                .parent_id
+                .as_deref()
+                .and_then(|id| self.node_id_cache.get(id))
+            else {
+                return false;
+            };
+            match parent.kind {
+                NodeKind::Method | NodeKind::Constructor => return true,
+                NodeKind::Class
+                | NodeKind::InnerClass
+                | NodeKind::Enum
+                | NodeKind::Interface
+                | NodeKind::Annotation => owner = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Reports the candidates behind an unresolved reference, when the reason
     /// it went unresolved was a tie rather than an absence.
     ///
@@ -3110,7 +3157,7 @@ impl<'a> ReferenceResolver<'a> {
         {
             return None;
         }
-        if uref.reference_kind != EdgeKind::Calls {
+        if uref.reference_kind != EdgeKind::Calls || self.is_java_body_class_this(uref) {
             return None;
         }
         // A GDScript typed ref that did not resolve is not a name tie: its

@@ -122,11 +122,11 @@ fn java_local_and_anonymous_classes_own_their_methods_and_calls() {
     }
 }
 
-async fn index_nested_source() -> (TempDir, TokenSave) {
+async fn index_source(file_name: &str, source: &str) -> (TempDir, TokenSave) {
     let dir = TempDir::new().expect("create temp dir");
-    let path = dir.path().join("src/probe/Nested.java");
+    let path = dir.path().join(file_name);
     fs::create_dir_all(path.parent().expect("parent")).expect("create parent dir");
-    fs::write(&path, NESTED_SRC).expect("write fixture file");
+    fs::write(&path, source).expect("write fixture file");
     let ts = TokenSave::init(dir.path()).await.expect("init tokensave");
     ts.sync().await.expect("sync tokensave");
     (dir, ts)
@@ -150,7 +150,7 @@ async fn caller_names(ts: &TokenSave, target_name: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn java_calls_inside_local_and_anonymous_classes_resolve_to_their_targets() {
-    let (_dir, ts) = index_nested_source().await;
+    let (_dir, ts) = index_source("src/probe/Nested.java", NESTED_SRC).await;
     let prefix = "src/probe/Nested.java::Nested";
 
     for (target, caller) in [
@@ -314,4 +314,192 @@ async fn java_anonymous_classes_on_one_line_keep_their_calls_after_forced_sync()
         forced_ids, initial_ids,
         "IDs must be stable across forced sync"
     );
+}
+
+const NESTED_RECEIVERS_SRC: &str = r#"package probe;
+
+class Delegate { void ping() {} }
+
+class Receivers {
+    void target() {}
+    void outer() { this.target(); }
+
+    void local() {
+        class Worker {
+            Delegate delegate = new Delegate();
+            void work() { this.target(1); }
+            void useDelegate() { this.delegate.ping(); }
+            class Member {
+                void work() { this.target(); }
+                void target() {}
+            }
+            void target() {}
+            void target(int value) {}
+        }
+    }
+
+    Runnable[] anonymous() {
+        return new Runnable[] {
+            new Runnable() { public void run() { this.target(); } void target() {} },
+            new Runnable() { public void run() { this.target(); } void target() {} }
+        };
+    }
+
+    void left() { class Twin { void work() { this.twin(); } void twin() {} } } void right() { class Twin { void work() { this.twin(); } void twin() {} } }
+
+    void blocks(boolean flag) {
+        if (flag) { class Twin { void work() { this.twin(); } void twin() {} } } else { class Twin { void work() { this.twin(); } void twin() {} } }
+    }
+}
+
+class Base {
+    void external() {}
+    void choice(int value) {}
+}
+
+class Fallback {
+    void external() {}
+
+    void local() {
+        class Worker extends Base {
+            void work() { this.external(); }
+            void choose() { this.choice(1); }
+            void choice(String text) {}
+        }
+    }
+}
+"#;
+
+const NESTED_RECEIVERS_PATH: &str = "src/probe/Receivers.java";
+
+async fn caller_ids(ts: &TokenSave, target: &Node) -> Vec<String> {
+    ts.get_callers(&target.id, 1)
+        .await
+        .expect("read callers")
+        .into_iter()
+        .map(|(caller, _)| caller.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn java_this_calls_belong_to_the_lexical_receiver() {
+    let (_dir, ts) = index_source(NESTED_RECEIVERS_PATH, NESTED_RECEIVERS_SRC).await;
+    let nodes = ts
+        .get_nodes_by_file(NESTED_RECEIVERS_PATH)
+        .await
+        .expect("read fixture nodes");
+    let outer = nodes
+        .iter()
+        .find(|node| node.name == "outer")
+        .expect("outer caller");
+    let outer_target = nodes
+        .iter()
+        .find(|node| node.name == "target" && node.parent_id == outer.parent_id)
+        .expect("outer target");
+    assert_eq!(caller_ids(&ts, outer_target).await, [outer.id.clone()]);
+
+    let local = nodes
+        .iter()
+        .find(|node| {
+            node.qualified_name.ends_with("::Worker::work")
+                && node.qualified_name.contains("Receivers::local")
+        })
+        .expect("local caller");
+    let mut overloads = nodes
+        .iter()
+        .filter(|node| node.name == "target" && node.parent_id == local.parent_id)
+        .collect::<Vec<_>>();
+    overloads.sort_by_key(|node| node.start_line);
+    assert_eq!(overloads.len(), 2);
+    assert!(caller_ids(&ts, overloads[0]).await.is_empty());
+    assert_eq!(caller_ids(&ts, overloads[1]).await, [local.id.clone()]);
+    let ping = nodes
+        .iter()
+        .find(|node| node.name == "ping")
+        .expect("delegate target");
+    let use_delegate = nodes
+        .iter()
+        .find(|node| node.name == "useDelegate")
+        .expect("delegate caller");
+    assert_eq!(caller_ids(&ts, ping).await, [use_delegate.id.clone()]);
+
+    let member = nodes
+        .iter()
+        .find(|node| node.qualified_name.ends_with("::Worker::Member::work"))
+        .expect("member caller inside a local class");
+    let member_target = nodes
+        .iter()
+        .find(|node| node.name == "target" && node.parent_id == member.parent_id)
+        .expect("member receiver method");
+    assert_eq!(caller_ids(&ts, member_target).await, [member.id.clone()]);
+
+    let runs = by_column(&nodes, NodeKind::Method, "run");
+    assert_eq!(runs.len(), 2);
+    for run in runs {
+        let target = nodes
+            .iter()
+            .find(|node| node.name == "target" && node.parent_id == run.parent_id)
+            .expect("anonymous receiver method");
+        assert_eq!(caller_ids(&ts, target).await, [run.id]);
+    }
+
+    let outer_external = nodes
+        .iter()
+        .find(|node| node.qualified_name.ends_with("::Fallback::external"))
+        .expect("unrelated enclosing method");
+    assert!(caller_ids(&ts, outer_external).await.is_empty());
+
+    let wrong_overload = nodes
+        .iter()
+        .find(|node| node.qualified_name.ends_with("::Worker::choice"))
+        .expect("inapplicable overload");
+    assert!(caller_ids(&ts, wrong_overload).await.is_empty());
+}
+
+async fn assert_local_class_ids(ts: &TokenSave) -> Vec<String> {
+    let nodes = ts
+        .get_nodes_by_file(NESTED_RECEIVERS_PATH)
+        .await
+        .expect("read fixture nodes");
+    let mut twins = nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::InnerClass && node.name == "Twin")
+        .collect::<Vec<_>>();
+    twins.sort_by_key(|node| (node.start_line, node.start_column));
+    assert_eq!(twins.len(), 4, "two same-line classes per case");
+    assert_eq!(twins[0].start_line, twins[1].start_line);
+    assert_eq!(twins[2].start_line, twins[3].start_line);
+    assert_ne!(twins[0].parent_id, twins[1].parent_id);
+    assert_eq!(twins[2].parent_id, twins[3].parent_id);
+
+    let mut ids = Vec::new();
+    for twin in twins {
+        let work = nodes
+            .iter()
+            .find(|node| node.name == "work" && node.parent_id.as_deref() == Some(twin.id.as_str()))
+            .expect("method in this local class");
+        let target = nodes
+            .iter()
+            .find(|node| node.name == "twin" && node.parent_id == work.parent_id)
+            .expect("target in this local class");
+        assert_eq!(caller_ids(ts, target).await, [work.id.clone()]);
+        ids.extend([twin.id.clone(), work.id.clone(), target.id.clone()]);
+    }
+    assert_eq!(
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        ids.len()
+    );
+    ids
+}
+
+#[tokio::test]
+async fn java_same_line_local_class_ids_survive_a_forced_rebuild() {
+    let (dir, ts) = index_source(NESTED_RECEIVERS_PATH, NESTED_RECEIVERS_SRC).await;
+    let initial = assert_local_class_ids(&ts).await;
+    drop(ts);
+    let ts = TokenSave::open_rebuilding_failed_migration(dir.path())
+        .await
+        .expect("reopen fixture");
+    ts.index_all().await.expect("force a rebuild");
+    assert_eq!(assert_local_class_ids(&ts).await, initial);
 }

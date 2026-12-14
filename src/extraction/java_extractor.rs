@@ -1,6 +1,7 @@
 /// Tree-sitter based Java source code extractor.
 ///
 /// Parses Java source files and emits nodes and edges for the code graph.
+use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
@@ -12,6 +13,18 @@ use crate::types::{
 
 /// Extracts code graph nodes and edges from Java source files using tree-sitter.
 pub struct JavaExtractor;
+
+struct BodyClassMethod {
+    id: String,
+    parameter_count: usize,
+    variadic: bool,
+}
+
+struct BodyClassMethods {
+    owner_id: String,
+    has_explicit_base: bool,
+    by_name: HashMap<String, Vec<BodyClassMethod>>,
+}
 
 /// Internal state used during AST traversal.
 struct ExtractionState {
@@ -28,9 +41,9 @@ struct ExtractionState {
     class_depth: usize,
     /// Track whether we are inside an interface (for abstract method detection).
     inside_interface: bool,
-    /// Position of the innermost enclosing anonymous class, set while its
-    /// body is visited. See [`ExtractionState::node_id`].
-    anonymous_scope: Option<String>,
+    /// The source position distinguishes method-local types with the same name.
+    body_class_scope: Option<String>,
+    body_class_methods: Option<BodyClassMethods>,
 }
 
 impl ExtractionState {
@@ -50,18 +63,13 @@ impl ExtractionState {
             timestamp,
             class_depth: 0,
             inside_interface: false,
-            anonymous_scope: None,
+            body_class_scope: None,
+            body_class_methods: None,
         }
     }
 
-    /// Returns the ID of a declaration node.
-    ///
-    /// Inside an anonymous class, the name is prefixed with that class's
-    /// source position: two anonymous classes on one line share kind, name
-    /// and line, and so would their same-named members. Elsewhere this is
-    /// `generate_node_id` unchanged.
     fn node_id(&self, kind: &NodeKind, name: &str, line: u32) -> String {
-        match &self.anonymous_scope {
+        match &self.body_class_scope {
             Some(scope) => {
                 generate_node_id(&self.file_path, kind, &format!("{scope}::{name}"), line)
             }
@@ -356,14 +364,25 @@ impl JavaExtractor {
     /// Visits an anonymous class (`new Type() { ... }`) as a class named
     /// `<anonymous>` that holds the methods of its body.
     fn visit_anonymous_class(state: &mut ExtractionState, creation: TsNode<'_>, body: TsNode<'_>) {
-        let name = "<anonymous>".to_string();
-        let position = creation.start_position();
+        Self::with_body_class_identity(state, creation, "<anonymous>", |state| {
+            let name = "<anonymous>".to_string();
+            let id = Self::push_class_node(state, creation, &name);
+            Self::visit_class_body(state, name, id, Some(body));
+        });
+    }
+
+    fn with_body_class_identity(
+        state: &mut ExtractionState,
+        declaration: TsNode<'_>,
+        marker: &str,
+        visit: impl FnOnce(&mut ExtractionState),
+    ) {
+        let position = declaration.start_position();
         let outer_scope = state
-            .anonymous_scope
-            .replace(format!("<anonymous>@{}:{}", position.row, position.column));
-        let id = Self::push_class_node(state, creation, &name);
-        Self::visit_class_body(state, name, id, Some(body));
-        state.anonymous_scope = outer_scope;
+            .body_class_scope
+            .replace(format!("{marker}@{}:{}", position.row, position.column));
+        visit(state);
+        state.body_class_scope = outer_scope;
     }
 
     /// Visits the members of a class body with the class on the node stack.
@@ -373,6 +392,19 @@ impl JavaExtractor {
         id: String,
         body: Option<TsNode<'_>>,
     ) {
+        let outer_methods = state.body_class_methods.take();
+        if let Some(body) = body.filter(|_| state.body_class_scope.is_some()) {
+            state.body_class_methods = Some(BodyClassMethods {
+                owner_id: id.clone(),
+                has_explicit_base: body.parent().is_none_or(|declaration| {
+                    declaration.kind() != "class_declaration"
+                        || Self::has_child_of_kind(declaration, "superclass")
+                        || Self::has_child_of_kind(declaration, "super_interfaces")
+                }),
+                by_name: Self::collect_body_class_methods(state, body),
+            });
+        }
+
         state.node_stack.push((name, id));
         state.class_depth += 1;
         if let Some(body) = body {
@@ -380,6 +412,7 @@ impl JavaExtractor {
         }
         state.class_depth -= 1;
         state.node_stack.pop();
+        state.body_class_methods = outer_methods;
     }
 
     /// Visits the local and anonymous classes in a method or constructor body,
@@ -399,7 +432,9 @@ impl JavaExtractor {
             match child.kind() {
                 "class_declaration" => {
                     Self::with_owner(state, owner_name, owner_id, |state| {
-                        Self::visit_class(state, child);
+                        Self::with_body_class_identity(state, child, "<local>", |state| {
+                            Self::visit_class(state, child);
+                        });
                     });
                 }
                 "class_body" if node.kind() == "object_creation_expression" => {
@@ -761,7 +796,18 @@ impl JavaExtractor {
         }
     }
 
-    /// Extract a method declaration.
+    fn has_method_body(node: TsNode<'_>) -> bool {
+        node.child_by_field_name("body").is_some() || Self::has_child_of_kind(node, "block")
+    }
+
+    fn method_kind(state: &ExtractionState, node: TsNode<'_>, has_body: bool) -> NodeKind {
+        if Self::has_modifier(node, state, "abstract") || (state.inside_interface && !has_body) {
+            NodeKind::AbstractMethod
+        } else {
+            NodeKind::Method
+        }
+    }
+
     fn visit_method(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
         let visibility = Self::extract_java_visibility(node, state);
@@ -773,20 +819,8 @@ impl JavaExtractor {
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
 
-        // Determine if this is an abstract method.
-        // A method is abstract if:
-        //   1. It has the `abstract` modifier, or
-        //   2. It is in an interface and has no body (no `block` child).
-        let has_abstract_modifier = Self::has_modifier(node, state, "abstract");
-        let has_body =
-            node.child_by_field_name("body").is_some() || Self::has_child_of_kind(node, "block");
-        let is_abstract = has_abstract_modifier || (state.inside_interface && !has_body);
-
-        let kind = if is_abstract {
-            NodeKind::AbstractMethod
-        } else {
-            NodeKind::Method
-        };
+        let has_body = Self::has_method_body(node);
+        let kind = Self::method_kind(state, node, has_body);
 
         let id = state.node_id(&kind, &name, start_line);
         let metrics = count_complexity(node, &JAVA_COMPLEXITY, &state.source);
@@ -1730,9 +1764,88 @@ impl JavaExtractor {
         fn_node: TsNode<'_>,
         fn_node_id: &str,
     ) {
-        let self_type = Self::enclosing_class_type(state);
+        let self_type = if state.body_class_scope.is_none() {
+            Self::enclosing_class_type(state)
+        } else {
+            None
+        };
         let var_types = Self::collect_var_types(state, fn_node, self_type.as_deref());
         Self::emit_typed_method_calls(state, fn_node, fn_node_id, &var_types);
+    }
+
+    fn collect_body_class_methods(
+        state: &ExtractionState,
+        body: TsNode<'_>,
+    ) -> HashMap<String, Vec<BodyClassMethod>> {
+        let mut by_name: HashMap<String, Vec<BodyClassMethod>> = HashMap::new();
+        let mut cursor = body.walk();
+        for method in body.named_children(&mut cursor) {
+            if method.kind() != "method_declaration" {
+                continue;
+            }
+            let (Some(name), Some(parameters)) = (
+                Self::extract_name(state, method),
+                method.child_by_field_name("parameters"),
+            ) else {
+                continue;
+            };
+            let mut parameters_cursor = parameters.walk();
+            let mut parameter_count = 0;
+            let mut variadic = false;
+            for param in parameters.named_children(&mut parameters_cursor) {
+                match param.kind() {
+                    "formal_parameter" => parameter_count += 1,
+                    "spread_parameter" => variadic = true,
+                    _ => {}
+                }
+            }
+            let kind = Self::method_kind(state, method, Self::has_method_body(method));
+            let id = state.node_id(&kind, &name, method.start_position().row as u32);
+            by_name.entry(name).or_default().push(BodyClassMethod {
+                id,
+                parameter_count,
+                variadic,
+            });
+        }
+        by_name
+    }
+
+    fn body_class_this_target(state: &ExtractionState, invocation: TsNode<'_>) -> Option<String> {
+        let scope = state.body_class_methods.as_ref()?;
+        if state.parent_node_id() != Some(scope.owner_id.as_str())
+            || invocation.child_by_field_name("object")?.kind() != "this"
+        {
+            return None;
+        }
+        let name = state.node_text(invocation.child_by_field_name("name")?);
+        let candidates = scope.by_name.get(&name)?;
+        let arguments = invocation.child_by_field_name("arguments")?;
+        let mut cursor = arguments.walk();
+        let arity = arguments
+            .named_children(&mut cursor)
+            .filter(|argument| !argument.is_extra())
+            .count();
+        let mut applicable = candidates.iter().filter(|candidate| {
+            candidate.parameter_count == arity
+                || (candidate.variadic && candidate.parameter_count < arity)
+        });
+        let target = applicable.next()?;
+        // Arity alone cannot rule out a better inherited overload.
+        if (scope.has_explicit_base || matches!(name.as_str(), "equals" | "wait"))
+            && (arity != 0 || target.variadic)
+        {
+            return None;
+        }
+        if applicable.next().is_some()
+            || candidates
+                .iter()
+                .filter(|other| other.id == target.id)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        Some(target.id.clone())
     }
 
     fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
@@ -1743,6 +1856,15 @@ impl JavaExtractor {
                 match child.kind() {
                     "method_invocation" => {
                         let callee_name = Self::extract_method_invocation_name(state, child);
+                        if let Some(target) = Self::body_class_this_target(state, child) {
+                            state.edges.push(Edge {
+                                source: fn_node_id.to_string(),
+                                target,
+                                kind: EdgeKind::Calls,
+                                line: Some(child.start_position().row as u32),
+                                resolved_by: None,
+                            });
+                        }
                         state.unresolved_refs.push(UnresolvedRef {
                             from_node_id: fn_node_id.to_string(),
                             reference_name: callee_name,
