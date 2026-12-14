@@ -456,6 +456,84 @@ async fn java_this_calls_belong_to_the_lexical_receiver() {
     assert!(caller_ids(&ts, wrong_overload).await.is_empty());
 }
 
+const LOCAL_RECEIVER_PATH: &str = "src/probe/P.java";
+const LOCAL_RECEIVER_SRC: &str = r#"package probe;
+class P {
+    void left()  { class Twin { void twin() {} } Twin t = new Twin(); t.twin(); }
+    void right() { class Twin { void twin() {} } Twin t = new Twin(); t.twin(); }
+    void enclosing() {
+        class Twin { void twin() {} }
+        Twin t = new Twin();
+        class Reader { void invoke() { for (int i = 0; i < 1; i++) { t.twin(); } } }
+    }
+    void overloaded() {
+        class Twin {
+            void choose(String s) {}
+            void choose(Integer n) {}
+        }
+        Twin t = new Twin();
+        t.choose("value");
+    }
+}
+"#;
+
+async fn assert_local_receiver_callers(ts: &TokenSave, phase: &str) {
+    let nodes = ts
+        .get_nodes_by_file(LOCAL_RECEIVER_PATH)
+        .await
+        .expect("read fixture nodes");
+    for (scope, caller_path) in [
+        ("left", "::P::left"),
+        ("right", "::P::right"),
+        ("enclosing", "::P::enclosing::Reader::invoke"),
+    ] {
+        let caller = nodes
+            .iter()
+            .find(|node| node.qualified_name.ends_with(caller_path))
+            .expect("enclosing method");
+        let target = nodes
+            .iter()
+            .find(|node| {
+                node.qualified_name
+                    .ends_with(&format!("::P::{scope}::Twin::twin"))
+            })
+            .expect("local method");
+        assert_eq!(
+            caller_ids(ts, target).await.as_slice(),
+            std::slice::from_ref(&caller.id),
+            "{phase}: exact callers of {}",
+            target.qualified_name
+        );
+    }
+    let overloads: Vec<_> = nodes
+        .iter()
+        .filter(|node| {
+            node.qualified_name
+                .ends_with("::P::overloaded::Twin::choose")
+        })
+        .collect();
+    assert_eq!(overloads.len(), 2);
+    for target in overloads {
+        assert!(
+            caller_ids(ts, target).await.is_empty(),
+            "{phase}: extractor should leave overloaded call unresolved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn java_typed_calls_bind_to_the_lexical_local_class() {
+    let (dir, ts) = index_source(LOCAL_RECEIVER_PATH, LOCAL_RECEIVER_SRC).await;
+    assert_local_receiver_callers(&ts, "sync").await;
+    drop(ts);
+
+    let ts = TokenSave::open_rebuilding_failed_migration(dir.path())
+        .await
+        .expect("reopen fixture");
+    ts.index_all().await.expect("force a rebuild");
+    assert_local_receiver_callers(&ts, "forced sync").await;
+}
+
 async fn assert_local_class_ids(ts: &TokenSave) -> Vec<String> {
     let nodes = ts
         .get_nodes_by_file(NESTED_RECEIVERS_PATH)

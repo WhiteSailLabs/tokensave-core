@@ -14,6 +14,8 @@ use crate::types::{
 /// Extracts code graph nodes and edges from Java source files using tree-sitter.
 pub struct JavaExtractor;
 
+pub(crate) const JAVA_LOCAL_CALL_REF_PREFIX: &str = "<local-receiver>::";
+
 struct BodyClassMethod {
     id: String,
     parameter_count: usize,
@@ -44,6 +46,8 @@ struct ExtractionState {
     /// The source position distinguishes method-local types with the same name.
     body_class_scope: Option<String>,
     body_class_methods: Option<BodyClassMethods>,
+    has_local_classes: bool,
+    local_receiver_methods: HashMap<usize, BodyClassMethods>,
 }
 
 impl ExtractionState {
@@ -65,6 +69,8 @@ impl ExtractionState {
             inside_interface: false,
             body_class_scope: None,
             body_class_methods: None,
+            has_local_classes: false,
+            local_receiver_methods: HashMap::new(),
         }
     }
 
@@ -149,6 +155,7 @@ impl JavaExtractor {
 
         // Walk the AST.
         let root = tree.root_node();
+        state.has_local_classes = Self::has_local_classes(root);
         Self::visit_children(&mut state, root);
 
         state.node_stack.pop();
@@ -371,18 +378,19 @@ impl JavaExtractor {
         });
     }
 
-    fn with_body_class_identity(
+    fn with_body_class_identity<T>(
         state: &mut ExtractionState,
         declaration: TsNode<'_>,
         marker: &str,
-        visit: impl FnOnce(&mut ExtractionState),
-    ) {
+        visit: impl FnOnce(&mut ExtractionState) -> T,
+    ) -> T {
         let position = declaration.start_position();
         let outer_scope = state
             .body_class_scope
             .replace(format!("{marker}@{}:{}", position.row, position.column));
-        visit(state);
+        let result = visit(state);
         state.body_class_scope = outer_scope;
+        result
     }
 
     /// Visits the members of a class body with the class on the node stack.
@@ -394,15 +402,7 @@ impl JavaExtractor {
     ) {
         let outer_methods = state.body_class_methods.take();
         if let Some(body) = body.filter(|_| state.body_class_scope.is_some()) {
-            state.body_class_methods = Some(BodyClassMethods {
-                owner_id: id.clone(),
-                has_explicit_base: body.parent().is_none_or(|declaration| {
-                    declaration.kind() != "class_declaration"
-                        || Self::has_child_of_kind(declaration, "superclass")
-                        || Self::has_child_of_kind(declaration, "super_interfaces")
-                }),
-                by_name: Self::collect_body_class_methods(state, body),
-            });
+            state.body_class_methods = Some(Self::body_class_methods(state, body, id.clone()));
         }
 
         state.node_stack.push((name, id));
@@ -876,8 +876,7 @@ impl JavaExtractor {
 
         // Extract call sites from the method body.
         if has_body {
-            Self::extract_call_sites(state, node, &id);
-            Self::extract_receiver_typed_calls(state, node, &id);
+            Self::extract_member_calls(state, node, &id);
             Self::visit_body_classes(state, node, &name, &id);
         }
     }
@@ -943,8 +942,7 @@ impl JavaExtractor {
         Self::extract_type_refs(state, node, &id);
 
         // Extract call sites from the constructor body.
-        Self::extract_call_sites(state, node, &id);
-        Self::extract_receiver_typed_calls(state, node, &id);
+        Self::extract_member_calls(state, node, &id);
         Self::visit_body_classes(state, node, &name, &id);
     }
 
@@ -1712,65 +1710,268 @@ impl JavaExtractor {
         }
     }
 
-    /// Emits a `Type::method` Calls ref for `recv.method(...)` whose receiver
-    /// type is known (#141), so the resolver binds to the right class method.
-    fn emit_typed_method_calls(
-        state: &mut ExtractionState,
-        node: TsNode<'_>,
-        fn_node_id: &str,
-        var_types: &std::collections::HashMap<String, String>,
-    ) {
-        let mut cursor = node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.kind() == "method_invocation" {
-                    if let (Some(obj), Some(name)) = (
-                        child.child_by_field_name("object"),
-                        child.child_by_field_name("name"),
-                    ) {
-                        let ty = match obj.kind() {
-                            "this" => var_types.get("this").cloned(),
-                            "identifier" => var_types.get(&state.node_text(obj)).cloned(),
-                            _ => None,
-                        };
-                        if let Some(ty) = ty {
-                            let method = state.node_text(name);
-                            state.unresolved_refs.push(UnresolvedRef {
-                                from_node_id: fn_node_id.to_string(),
-                                reference_name: format!("{ty}::{method}"),
-                                reference_kind: EdgeKind::Calls,
-                                line: child.start_position().row as u32,
-                                column: child.start_position().column as u32,
-                                file_path: state.file_path.clone(),
-                            });
-                        }
-                    }
-                }
-                if !matches!(child.kind(), "class_declaration" | "method_declaration") {
-                    Self::emit_typed_method_calls(state, child, fn_node_id, var_types);
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Receiver-type-aware method-call extraction (#141), mirroring the Rust
-    /// pass.
-    fn extract_receiver_typed_calls(
-        state: &mut ExtractionState,
-        fn_node: TsNode<'_>,
-        fn_node_id: &str,
-    ) {
+    fn extract_member_calls(state: &mut ExtractionState, node: TsNode<'_>, id: &str) {
         let self_type = if state.body_class_scope.is_none() {
             Self::enclosing_class_type(state)
         } else {
             None
         };
-        let var_types = Self::collect_var_types(state, fn_node, self_type.as_deref());
-        Self::emit_typed_method_calls(state, fn_node, fn_node_id, &var_types);
+        let var_types = Self::collect_var_types(state, node, self_type.as_deref());
+        // Keep the raw references ahead of typed fallbacks when both resolve
+        // to the same edge.
+        let mut typed_refs = Vec::new();
+        Self::extract_call_sites(state, node, id, &var_types, &mut typed_refs);
+        state.unresolved_refs.extend(typed_refs);
+    }
+
+    fn is_local_class(node: TsNode<'_>) -> bool {
+        node.kind() == "class_declaration" && node.parent().is_some_and(Self::is_local_block)
+    }
+
+    fn is_local_block(node: TsNode<'_>) -> bool {
+        matches!(
+            node.kind(),
+            "block" | "constructor_body" | "switch_block_statement_group"
+        )
+    }
+
+    fn has_local_classes(node: TsNode<'_>) -> bool {
+        let mut cursor = node.walk();
+        loop {
+            if Self::is_local_class(cursor.node()) {
+                return true;
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn variable_declarator<'tree>(
+        state: &ExtractionState,
+        declaration: TsNode<'tree>,
+        name: &str,
+    ) -> Option<TsNode<'tree>> {
+        let mut cursor = declaration.walk();
+        let mut declarators = declaration
+            .named_children(&mut cursor)
+            .filter(|node| node.kind() == "variable_declarator");
+        declarators.find(|node| {
+            node.child_by_field_name("name")
+                .is_some_and(|ident| state.node_text(ident) == name)
+        })
+    }
+
+    fn declared_or_inferred_type<'tree>(
+        state: &ExtractionState,
+        declaration: TsNode<'tree>,
+        binding: TsNode<'tree>,
+    ) -> Option<TsNode<'tree>> {
+        let ty = declaration.child_by_field_name("type")?;
+        if state.node_text(ty) != "var" {
+            return Some(ty);
+        }
+        let value = binding.child_by_field_name("value")?;
+        (value.kind() == "object_creation_expression")
+            .then(|| value.child_by_field_name("type"))
+            .flatten()
+    }
+
+    fn receiver_declared_type<'tree>(
+        state: &ExtractionState,
+        object: TsNode<'tree>,
+        name: &str,
+    ) -> Option<TsNode<'tree>> {
+        let has_name = |node: TsNode<'tree>| {
+            node.child_by_field_name("name")
+                .is_some_and(|ident| state.node_text(ident) == name)
+        };
+        for node in std::iter::successors(Some(object), TsNode::parent) {
+            let Some(parent) = node.parent() else { break };
+            if Self::is_local_block(parent) {
+                for sibling in
+                    std::iter::successors(node.prev_named_sibling(), TsNode::prev_named_sibling)
+                        .filter(|sibling| sibling.kind() == "local_variable_declaration")
+                {
+                    if let Some(binding) = Self::variable_declarator(state, sibling, name) {
+                        return Self::declared_or_inferred_type(state, sibling, binding);
+                    }
+                }
+            }
+            match parent.kind() {
+                "method_declaration" | "constructor_declaration" | "lambda_expression" => {
+                    let Some(parameters) = parent.child_by_field_name("parameters") else {
+                        continue;
+                    };
+                    if parameters.kind() == "identifier" && state.node_text(parameters) == name {
+                        return None;
+                    }
+                    let mut cursor = parameters.walk();
+                    for parameter in parameters.named_children(&mut cursor) {
+                        if has_name(parameter) {
+                            return parameter.child_by_field_name("type");
+                        }
+                        if (parameter.kind() == "identifier" && state.node_text(parameter) == name)
+                            || (parameter.kind() == "spread_parameter"
+                                && Self::variable_declarator(state, parameter, name).is_some())
+                        {
+                            return None;
+                        }
+                    }
+                }
+                "class_body" => {
+                    let mut cursor = parent.walk();
+                    for field in parent
+                        .named_children(&mut cursor)
+                        .filter(|node| node.kind() == "field_declaration")
+                    {
+                        if Self::variable_declarator(state, field, name).is_some() {
+                            return field.child_by_field_name("type");
+                        }
+                    }
+                }
+                "for_statement" => {
+                    if let Some(init) = parent
+                        .child_by_field_name("init")
+                        .filter(|init| *init != node && init.kind() == "local_variable_declaration")
+                    {
+                        if let Some(binding) = Self::variable_declarator(state, init, name) {
+                            return Self::declared_or_inferred_type(state, init, binding);
+                        }
+                    }
+                }
+                "enhanced_for_statement"
+                    if parent.child_by_field_name("body") == Some(node) && has_name(parent) =>
+                {
+                    return parent.child_by_field_name("type");
+                }
+                "catch_clause" => {
+                    let mut cursor = parent.walk();
+                    if parent
+                        .named_children(&mut cursor)
+                        .any(|child| child.kind() == "catch_formal_parameter" && has_name(child))
+                    {
+                        return None;
+                    }
+                }
+                "try_with_resources_statement"
+                    if parent.child_by_field_name("body") == Some(node) =>
+                {
+                    if let Some(resources) = parent.child_by_field_name("resources") {
+                        let mut cursor = resources.walk();
+                        let resource = resources.named_children(&mut cursor).find(|r| has_name(*r));
+                        if let Some(resource) = resource {
+                            return Self::declared_or_inferred_type(state, resource, resource);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn visible_local_class<'tree>(
+        state: &ExtractionState,
+        ty: TsNode<'tree>,
+    ) -> Option<TsNode<'tree>> {
+        let name_node = if ty.kind() == "generic_type" {
+            ty.named_child(0)?
+        } else {
+            ty
+        };
+        if name_node.kind() != "type_identifier" {
+            return None;
+        }
+        let name = state.node_text(name_node);
+        for node in std::iter::successors(Some(ty), TsNode::parent) {
+            if Self::is_local_class(node)
+                && Self::extract_name(state, node).as_deref() == Some(name.as_str())
+            {
+                return Some(node);
+            }
+            if node.parent().is_some_and(Self::is_local_block) {
+                for sibling in
+                    std::iter::successors(node.prev_named_sibling(), TsNode::prev_named_sibling)
+                {
+                    if Self::is_local_class(sibling)
+                        && Self::extract_name(state, sibling).as_deref() == Some(name.as_str())
+                    {
+                        return Some(sibling);
+                    }
+                }
+            }
+            if node.kind() == "class_body" {
+                let mut cursor = node.walk();
+                if node.named_children(&mut cursor).any(|member| {
+                    member.kind() == "class_declaration"
+                        && Self::extract_name(state, member).as_deref() == Some(name.as_str())
+                }) {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn local_receiver_class<'tree>(
+        state: &ExtractionState,
+        object: TsNode<'tree>,
+    ) -> Option<(TsNode<'tree>, bool)> {
+        if !state.has_local_classes || object.kind() != "identifier" {
+            return None;
+        }
+        let ty = Self::receiver_declared_type(state, object, &state.node_text(object))?;
+        let declared = Self::visible_local_class(state, ty)?;
+        // A `var` initialized with an anonymous subclass can dispatch to its override.
+        let exact = ty.parent().is_none_or(|parent| {
+            parent.kind() != "object_creation_expression"
+                || !Self::has_child_of_kind(parent, "class_body")
+        });
+        Some((declared, exact))
+    }
+
+    fn local_receiver_target(
+        state: &mut ExtractionState,
+        declaration: TsNode<'_>,
+        invocation: TsNode<'_>,
+    ) -> Option<String> {
+        let key = declaration.id();
+        if !state.local_receiver_methods.contains_key(&key) {
+            let body = declaration.child_by_field_name("body")?;
+            let name = Self::extract_name(state, declaration)?;
+            let methods = Self::with_body_class_identity(state, declaration, "<local>", |state| {
+                let id = state.node_id(
+                    &NodeKind::InnerClass,
+                    &name,
+                    declaration.start_position().row as u32,
+                );
+                Self::body_class_methods(state, body, id)
+            });
+            state.local_receiver_methods.insert(key, methods);
+        }
+        Self::body_class_target(state, invocation, state.local_receiver_methods.get(&key)?)
+    }
+
+    fn body_class_methods(
+        state: &ExtractionState,
+        body: TsNode<'_>,
+        owner_id: String,
+    ) -> BodyClassMethods {
+        BodyClassMethods {
+            owner_id,
+            has_explicit_base: body.parent().is_none_or(|declaration| {
+                declaration.kind() != "class_declaration"
+                    || Self::has_child_of_kind(declaration, "superclass")
+                    || Self::has_child_of_kind(declaration, "super_interfaces")
+            }),
+            by_name: Self::collect_body_class_methods(state, body),
+        }
     }
 
     fn collect_body_class_methods(
@@ -1817,6 +2018,14 @@ impl JavaExtractor {
         {
             return None;
         }
+        Self::body_class_target(state, invocation, scope)
+    }
+
+    fn body_class_target(
+        state: &ExtractionState,
+        invocation: TsNode<'_>,
+        scope: &BodyClassMethods,
+    ) -> Option<String> {
         let name = state.node_text(invocation.child_by_field_name("name")?);
         let candidates = scope.by_name.get(&name)?;
         let arguments = invocation.child_by_field_name("arguments")?;
@@ -1848,33 +2057,71 @@ impl JavaExtractor {
         Some(target.id.clone())
     }
 
-    fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
+    fn extract_method_call(
+        state: &mut ExtractionState,
+        invocation: TsNode<'_>,
+        caller: &str,
+        var_types: &HashMap<String, String>,
+        typed_refs: &mut Vec<UnresolvedRef>,
+    ) {
+        let mut name = Self::extract_method_invocation_name(state, invocation);
+        let object = invocation.child_by_field_name("object");
+        let local = object.and_then(|object| Self::local_receiver_class(state, object));
+        let target = if let Some((declaration, exact)) = local {
+            // The extractor owns this binding even when it cannot select an overload.
+            name.insert_str(0, JAVA_LOCAL_CALL_REF_PREFIX);
+            exact
+                .then(|| Self::local_receiver_target(state, declaration, invocation))
+                .flatten()
+        } else {
+            Self::body_class_this_target(state, invocation)
+        };
+        if let Some(target) = target {
+            state.edges.push(Edge {
+                source: caller.to_string(),
+                target,
+                kind: EdgeKind::Calls,
+                line: Some(invocation.start_position().row as u32),
+                resolved_by: None,
+            });
+        }
+
+        let reference = UnresolvedRef {
+            from_node_id: caller.to_string(),
+            reference_name: name,
+            reference_kind: EdgeKind::Calls,
+            line: invocation.start_position().row as u32,
+            column: invocation.start_position().column as u32,
+            file_path: state.file_path.clone(),
+        };
+        let receiver_type = object
+            .filter(|node| local.is_none() && matches!(node.kind(), "this" | "identifier"))
+            .and_then(|node| var_types.get(&state.node_text(node)));
+        if let (Some(ty), Some(method)) = (receiver_type, invocation.child_by_field_name("name")) {
+            typed_refs.push(UnresolvedRef {
+                reference_name: format!("{ty}::{}", state.node_text(method)),
+                ..reference.clone()
+            });
+        }
+        state.unresolved_refs.push(reference);
+    }
+
+    fn extract_call_sites(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        fn_node_id: &str,
+        var_types: &HashMap<String, String>,
+        typed_refs: &mut Vec<UnresolvedRef>,
+    ) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
                 match child.kind() {
                     "method_invocation" => {
-                        let callee_name = Self::extract_method_invocation_name(state, child);
-                        if let Some(target) = Self::body_class_this_target(state, child) {
-                            state.edges.push(Edge {
-                                source: fn_node_id.to_string(),
-                                target,
-                                kind: EdgeKind::Calls,
-                                line: Some(child.start_position().row as u32),
-                                resolved_by: None,
-                            });
-                        }
-                        state.unresolved_refs.push(UnresolvedRef {
-                            from_node_id: fn_node_id.to_string(),
-                            reference_name: callee_name,
-                            reference_kind: EdgeKind::Calls,
-                            line: child.start_position().row as u32,
-                            column: child.start_position().column as u32,
-                            file_path: state.file_path.clone(),
-                        });
+                        Self::extract_method_call(state, child, fn_node_id, var_types, typed_refs);
                         // Recurse for nested calls inside arguments, etc.
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites(state, child, fn_node_id, var_types, typed_refs);
                     }
                     "object_creation_expression" => {
                         let type_name = Self::extract_object_creation_type(state, child);
@@ -1887,12 +2134,12 @@ impl JavaExtractor {
                             file_path: state.file_path.clone(),
                         });
                         // Recurse for nested calls.
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites(state, child, fn_node_id, var_types, typed_refs);
                     }
                     // Skip nested method/constructor declarations.
                     "method_declaration" | "constructor_declaration" | "class_declaration" => {}
                     _ => {
-                        Self::extract_call_sites(state, child, fn_node_id);
+                        Self::extract_call_sites(state, child, fn_node_id, var_types, typed_refs);
                     }
                 }
                 if !cursor.goto_next_sibling() {

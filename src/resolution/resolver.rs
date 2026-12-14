@@ -1127,8 +1127,8 @@ impl<'a> ReferenceResolver<'a> {
             return self.try_qualified_match(uref);
         }
 
-        // The Java extractor handles method-local `this` calls without a name fallback.
-        if self.is_java_body_class_this(uref) {
+        // Method-local Java receivers are bound during extraction.
+        if self.is_java_extractor_bound_call(uref) {
             return None;
         }
 
@@ -3097,14 +3097,21 @@ impl<'a> ReferenceResolver<'a> {
         score
     }
 
-    fn is_java_body_class_this(&self, uref: &UnresolvedRef) -> bool {
-        if uref.reference_kind != EdgeKind::Calls
-            || uref
+    fn is_java_extractor_bound_call(&self, uref: &UnresolvedRef) -> bool {
+        uref.reference_kind == EdgeKind::Calls
+            && lang_from_path(&uref.file_path) == "java"
+            && (uref
                 .reference_name
-                .rsplit_once('.')
-                .map(|(receiver, _)| receiver)
-                != Some("this")
-            || lang_from_path(&uref.file_path) != "java"
+                .starts_with(crate::extraction::JAVA_LOCAL_CALL_REF_PREFIX)
+                || self.is_java_body_class_this(uref))
+    }
+
+    fn is_java_body_class_this(&self, uref: &UnresolvedRef) -> bool {
+        if uref
+            .reference_name
+            .rsplit_once('.')
+            .map(|(receiver, _)| receiver)
+            != Some("this")
         {
             return false;
         }
@@ -3157,7 +3164,7 @@ impl<'a> ReferenceResolver<'a> {
         {
             return None;
         }
-        if uref.reference_kind != EdgeKind::Calls || self.is_java_body_class_this(uref) {
+        if uref.reference_kind != EdgeKind::Calls || self.is_java_extractor_bound_call(uref) {
             return None;
         }
         // A GDScript typed ref that did not resolve is not a name tie: its
