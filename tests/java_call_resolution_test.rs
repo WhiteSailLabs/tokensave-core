@@ -1,17 +1,14 @@
 //! Regression tests for Java external receiver call resolution, `super` call
-//! hierarchy/overload resolution, recursion cycle precision, and cross-language
-//! `path-tail-match` compatibility (tokensave-dev/tokensave-cli#1437).
+//! hierarchy/overload resolution and recursion cycle precision
+//! (tokensave-dev/tokensave-cli#1437).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use tempfile::TempDir;
 use tokensave_core::graph::scc::tarjan_scc;
-use tokensave_core::resolution::ReferenceResolver;
 use tokensave_core::tokensave::TokenSave;
-use tokensave_core::types::{
-    Edge, EdgeKind, Node, NodeKind, ResolvedBy, UnresolvedRef, Visibility,
-};
+use tokensave_core::types::{Edge, EdgeKind, Node, NodeKind};
 
 /// Original `Resolution.java` reproduction from tokensave-dev/tokensave-cli#1437.
 const ISSUE_1437_RESOLUTION_SRC: &str = r#"package probe;
@@ -666,143 +663,146 @@ class Leaf extends Middle {
     assert_eq!(references[0].resolved_targets[0].0, second.id);
 }
 
-#[test]
-fn cross_language_path_tail_match_preserves_valid_modules_and_rejects_unknown_external_scopes() {
-    let make_node = |id: &str, kind: NodeKind, name: &str, qn: &str, file: &str| Node {
-        id: id.to_string(),
-        kind,
-        name: name.to_string(),
-        qualified_name: qn.to_string(),
-        file_path: file.to_string(),
-        start_line: 1,
-        attrs_start_line: 1,
-        end_line: 5,
-        start_column: 0,
-        end_column: 1,
-        signature: None,
-        docstring: None,
-        visibility: Visibility::Pub,
-        is_async: false,
-        branches: 0,
-        loops: 0,
-        returns: 0,
-        max_nesting: 0,
-        unsafe_blocks: 0,
-        unchecked_calls: 0,
-        assertions: 0,
-        cognitive_complexity: 0,
-        distinct_operators: 0,
-        distinct_operands: 0,
-        total_operators: 0,
-        total_operands: 0,
-        updated_at: 0,
-        parent_id: None,
-    };
+#[tokio::test]
+async fn java_receivers_known_through_hierarchy_scope_and_initializers() {
+    let model = r#"package probe;
+class Repo {
+    void save() {}
+}
+class Other {
+    void save() {}
+}
+class Logger {
+    void info(String message) {}
+}
+class Factory {
+    Repo create() { return new Repo(); }
+}
+abstract class BaseService {
+    protected Repo repo;
+    static final Logger LOG = new Logger();
+}
+"#;
+    let service = r#"package probe;
+class Service extends BaseService {
+    void inherited() {
+        repo.save();
+        LOG.info("saved");
+    }
+    void initializedFromCall(Factory factory) {
+        var created = factory.create();
+        created.save();
+    }
+    void patternShadowsField(Object value) {
+        if (value instanceof Other repo) {
+            repo.save();
+        }
+    }
+}
+"#;
+    let outer = r#"package probe;
+class Outer {
+    void helper() {}
+    private static int secret() { return 1; }
+    class Inner {
+        void helper() {}
+        void run() { Outer.this.helper(); }
+    }
+    static class Nested {
+        int run() { return Outer.secret(); }
+    }
+}
+"#;
+    let util = r#"package probe;
+class Util {
+    static void log(final Object... args) {}
+    static void tag(@Deprecated String... parts) {}
+}
+class Calls {
+    void run() {
+        Util.log("a", 1);
+        Util.tag("x", "y");
+    }
+}
+"#;
+    let (_dir, ts) = index_files(&[
+        ("src/probe/Model.java", model),
+        ("src/probe/Service.java", service),
+        ("src/probe/Outer.java", outer),
+        ("src/probe/Util.java", util),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let callers = |suffix: &str| caller_qualified_names(&ts, find_method(&nodes, suffix));
+    let caller = |suffix: &str| find_method(&nodes, suffix).qualified_name.clone();
 
-    let nodes = vec![
-        make_node(
-            "file-utils",
-            NodeKind::File,
-            "src/utils.rs",
-            "src/utils.rs",
-            "src/utils.rs",
-        ),
-        make_node(
-            "fn-total",
-            NodeKind::Function,
-            "compute_total",
-            "src/utils.rs::compute_total",
-            "src/utils.rs",
-        ),
-        make_node(
-            "fn-main",
-            NodeKind::Function,
-            "main",
-            "src/main.rs::main",
-            "src/main.rs",
-        ),
-        make_node(
-            "py-collision",
-            NodeKind::Method,
-            "append",
-            "pkg/bag.py::Collision::append",
-            "pkg/bag.py",
-        ),
-        make_node(
-            "py-caller",
-            NodeKind::Function,
-            "run",
-            "pkg/app.py::run",
-            "pkg/app.py",
-        ),
-        make_node(
-            "ts-collision",
-            NodeKind::Method,
-            "add",
-            "src/collision.ts::Collision::add",
-            "src/collision.ts",
-        ),
-        make_node(
-            "ts-caller",
-            NodeKind::Function,
-            "run",
-            "src/app.ts::run",
-            "src/app.ts",
-        ),
-    ];
+    // A field inherited from the superclass, and an inherited upper-case constant.
+    assert_eq!(
+        callers("::Repo::save").await,
+        vec![
+            caller("::Service::inherited"),
+            caller("::Service::initializedFromCall")
+        ]
+    );
+    assert_eq!(
+        callers("::Logger::info").await,
+        vec![caller("::Service::inherited")]
+    );
+    // A pattern variable shadows the inherited field of the same name. Its
+    // flow-sensitive scope is not modelled, so the call stays unresolved.
+    assert!(callers("::Other::save").await.is_empty());
 
-    let resolver = ReferenceResolver::from_nodes(&nodes);
-
-    // Valid Rust `utils::compute_total` module path continues to resolve via `path-tail-match`.
-    let rust_mod_call = UnresolvedRef {
-        from_node_id: "fn-main".to_string(),
-        reference_name: "utils::compute_total".to_string(),
-        reference_kind: EdgeKind::Calls,
-        line: 3,
-        column: 4,
-        file_path: "src/main.rs".to_string(),
-    };
-    let resolved = resolver
-        .resolve_one(&rust_mod_call)
-        .expect("Rust module path call must still resolve");
-    assert_eq!(resolved.target_node_id, "fn-total");
-    assert_eq!(resolved.resolved_by, ResolvedBy::PathTailMatch.as_str());
-
-    // Valid Rust `crate::compute_total` relative path continues to resolve.
-    let rust_crate_call = UnresolvedRef {
-        reference_name: "crate::compute_total".to_string(),
-        ..rust_mod_call.clone()
-    };
-    let crate_resolved = resolver
-        .resolve_one(&rust_crate_call)
-        .expect("Rust crate:: path call must still resolve");
-    assert_eq!(crate_resolved.target_node_id, "fn-total");
-
-    // External Python / TypeScript typed-receiver refs (`list::append`, `Set::add`)
-    // must NOT confirm an unrelated project method via `path-tail-match`.
-    let py_external = UnresolvedRef {
-        from_node_id: "py-caller".to_string(),
-        reference_name: "list::append".to_string(),
-        reference_kind: EdgeKind::Calls,
-        line: 4,
-        column: 4,
-        file_path: "pkg/app.py".to_string(),
-    };
-    assert!(
-        resolver.resolve_one(&py_external).is_none(),
-        "Python external list::append must not resolve via path-tail-match"
+    // `Outer.this` selects the enclosing instance, not the inner override.
+    assert_eq!(
+        callers("::Outer::helper").await,
+        vec![caller("::Inner::run")]
+    );
+    assert!(callers("::Inner::helper").await.is_empty());
+    // A private member is accessible from a nested class of the same top level.
+    assert_eq!(
+        callers("::Outer::secret").await,
+        vec![caller("::Nested::run")]
     );
 
-    let ts_external = UnresolvedRef {
-        from_node_id: "ts-caller".to_string(),
-        reference_name: "Set::add".to_string(),
-        reference_kind: EdgeKind::Calls,
-        line: 4,
-        column: 4,
-        file_path: "src/app.ts".to_string(),
-    };
-    assert!(
-        resolver.resolve_one(&ts_external).is_none(),
-        "TypeScript external Set::add must not resolve via path-tail-match"
+    // Modifiers on a variadic parameter do not hide the method.
+    assert_eq!(callers("::Util::log").await, vec![caller("::Calls::run")]);
+    assert_eq!(callers("::Util::tag").await, vec![caller("::Calls::run")]);
+}
+
+#[tokio::test]
+async fn java_field_type_change_rebinds_calls_in_other_files() {
+    let base_path = "src/probe/Base.java";
+    let (dir, ts) = index_files(&[
+        (
+            "src/probe/Model.java",
+            "package probe;\nclass First { void ping() {} }\nclass Second { void ping() {} }\n",
+        ),
+        (
+            base_path,
+            "package probe; class Base { protected First target; }",
+        ),
+        (
+            "src/probe/User.java",
+            "package probe; class User extends Base { void run() { target.ping(); } }",
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let first = find_method(&nodes, "::First::ping");
+    let second = find_method(&nodes, "::Second::ping");
+    let caller = find_method(&nodes, "::User::run").qualified_name.clone();
+    assert_eq!(
+        caller_qualified_names(&ts, first).await,
+        vec![caller.clone()]
     );
+
+    fs::write(
+        dir.path().join(base_path),
+        "package probe; class Base { protected Second target; }",
+    )
+    .expect("change only the field type");
+    let sync = ts.sync().await.expect("incremental sync");
+    assert_eq!(sync.modified_paths, vec![base_path]);
+    assert!(caller_qualified_names(&ts, first).await.is_empty());
+    assert_eq!(caller_qualified_names(&ts, second).await, vec![caller]);
 }

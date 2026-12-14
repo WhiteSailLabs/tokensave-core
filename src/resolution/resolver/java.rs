@@ -19,6 +19,7 @@ pub(super) struct JavaIndex<'a> {
     imports: HashMap<&'a str, Vec<&'a Node>>,
     types: HashMap<&'a str, OnceLock<Hierarchy>>,
     methods: HashMap<&'a str, OnceLock<Option<Method>>>,
+    fields: HashMap<&'a str, OnceLock<Option<Field>>>,
 }
 
 #[derive(Default)]
@@ -35,12 +36,20 @@ struct Method {
     returns: Option<String>,
 }
 
+struct Field {
+    ty: String,
+    is_private: bool,
+}
+
 thread_local! {
-    static PARSER: RefCell<Parser> = RefCell::new({
+    // `None` if the grammar cannot be loaded: declarations then parse to
+    // nothing and Java calls stay unresolved.
+    static PARSER: RefCell<Option<Parser>> = RefCell::new({
         let mut parser = Parser::new();
-        parser.set_language(&crate::extraction::ts_provider::language("java"))
-            .expect("Java grammar");
         parser
+            .set_language(&crate::extraction::ts_provider::language("java"))
+            .ok()
+            .map(|()| parser)
     });
 }
 
@@ -48,8 +57,23 @@ fn parse_declaration<T>(
     source: &str,
     inspect: impl FnOnce(SyntaxNode<'_>) -> Option<T>,
 ) -> Option<T> {
-    let tree = PARSER.with_borrow_mut(|parser| parser.parse(source, None))?;
+    let tree = PARSER.with_borrow_mut(|parser| parser.as_mut()?.parse(source, None))?;
     inspect(tree.root_node().named_child(0)?)
+}
+
+fn has_modifier(declaration: SyntaxNode<'_>, name: &str) -> bool {
+    let mut cursor = declaration.walk();
+    let found = declaration
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "modifiers")
+        .any(|modifiers| {
+            let mut cursor = modifiers.walk();
+            let found = modifiers
+                .children(&mut cursor)
+                .any(|modifier| modifier.kind() == name);
+            found
+        });
+    found
 }
 
 impl Method {
@@ -61,23 +85,11 @@ impl Method {
             let method = body
                 .named_children(&mut cursor)
                 .find(|child| child.kind() == "method_declaration")?;
-            let modifiers = method
-                .named_child(0)
-                .filter(|child| child.kind() == "modifiers");
-            let has_modifier = |name| {
-                modifiers.is_some_and(|modifiers| {
-                    let mut cursor = modifiers.walk();
-                    let found = modifiers
-                        .children(&mut cursor)
-                        .any(|modifier| modifier.kind() == name);
-                    found
-                })
-            };
             let mut result = Self {
                 parameters: Vec::new(),
                 variadic: false,
-                is_static: has_modifier("static"),
-                is_private: has_modifier("private"),
+                is_static: has_modifier(method, "static"),
+                is_private: has_modifier(method, "private"),
                 returns: type_name(method.child_by_field_name("type")?, source.as_bytes()),
             };
             let parameters = method.child_by_field_name("parameters")?;
@@ -87,7 +99,12 @@ impl Method {
                     "formal_parameter" => parameter.child_by_field_name("type")?,
                     "spread_parameter" => {
                         result.variadic = true;
-                        parameter.named_child(0)?
+                        // `final` and annotations precede the element type.
+                        let mut cursor = parameter.walk();
+                        let ty = parameter
+                            .named_children(&mut cursor)
+                            .find(|child| child.kind() != "modifiers")?;
+                        ty
                     }
                     "receiver_parameter" | "line_comment" | "block_comment" => continue,
                     _ => return None,
@@ -139,6 +156,40 @@ impl Method {
     }
 }
 
+impl Field {
+    /// Parses the declared type of a field from its stored declaration, which
+    /// the resolution query truncates: only the type and declarators, which
+    /// precede the initializer, have to survive.
+    fn parse(node: &Node) -> Option<Self> {
+        let source = format!("class Holder {{ {}\n}}", node.signature.as_deref()?);
+        parse_declaration(&source, |class| {
+            let body = class.child_by_field_name("body")?;
+            let mut cursor = body.walk();
+            let field = body
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "field_declaration")?;
+            let mut cursor = field.walk();
+            let declares =
+                field
+                    .children_by_field_name("declarator", &mut cursor)
+                    .any(|declarator| {
+                        declarator
+                            .child_by_field_name("name")
+                            .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+                            == Some(node.name.as_str())
+                    });
+            let ty = field.child_by_field_name("type")?;
+            if !declares || ty.has_error() {
+                return None;
+            }
+            Some(Self {
+                ty: type_name(ty, source.as_bytes())?,
+                is_private: has_modifier(field, "private"),
+            })
+        })
+    }
+}
+
 impl Hierarchy {
     fn parse(node: &Node) -> Self {
         let Some(signature) = &node.signature else {
@@ -186,6 +237,9 @@ impl<'a> JavaIndex<'a> {
             NodeKind::Method | NodeKind::AbstractMethod => {
                 self.methods.insert(&node.id, OnceLock::new());
             }
+            NodeKind::Field => {
+                self.fields.insert(&node.id, OnceLock::new());
+            }
             NodeKind::Class | NodeKind::InnerClass | NodeKind::Interface | NodeKind::Enum => {
                 self.types.insert(&node.id, OnceLock::new());
             }
@@ -211,6 +265,13 @@ impl<'a> JavaIndex<'a> {
             .get_or_init(|| Method::parse(node))
             .as_ref()
     }
+
+    fn field(&self, node: &Node) -> Option<&Field> {
+        self.fields
+            .get(node.id.as_str())?
+            .get_or_init(|| Field::parse(node))
+            .as_ref()
+    }
 }
 
 impl<'a> ReferenceResolver<'a> {
@@ -231,14 +292,13 @@ impl<'a> ReferenceResolver<'a> {
                 (self.java_type(owner, ty)?, false)
             } else {
                 let (receiver, _) = raw.rsplit_once('.')?;
-                match receiver {
-                    "this" => (owner, false),
-                    "super" => (self.java_superclass(owner)?, false),
-                    receiver if receiver.ends_with(".super") => (
-                        self.java_super_receiver(owner, receiver.strip_suffix(".super"))?,
-                        false,
-                    ),
-                    ty => (self.java_type(owner, ty)?, true),
+                match (receiver, receiver.strip_suffix(".super")) {
+                    ("this", _) => (owner, false),
+                    ("super", _) => (self.java_superclass(owner)?, false),
+                    (_, Some(qualifier)) => {
+                        (self.java_super_receiver(owner, Some(qualifier))?, false)
+                    }
+                    (ty, None) => (self.java_type(owner, ty)?, true),
                 }
             };
             self.java_method_target(start, owner, name, None, static_only)?
@@ -269,6 +329,83 @@ impl<'a> ReferenceResolver<'a> {
                 .copied()
                 .filter(|candidate| self.java.types.contains_key(candidate.id.as_str())),
         )
+    }
+
+    /// The outermost type around `node`: Java grants private access anywhere
+    /// within the same top-level declaration.
+    fn java_top_level(&self, node: &'a Node) -> &'a Node {
+        let mut top = node;
+        for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
+            match self.java_enclosing_type(top) {
+                Some(enclosing) => top = enclosing,
+                None => break,
+            }
+        }
+        top
+    }
+
+    /// The declared type of field `name`, looked up through `owner`'s
+    /// hierarchy and then through each enclosing type's, as a simple name is
+    /// in Java. The type is resolved in the file that declares the field.
+    fn java_field_type(&self, owner: &'a Node, name: &str) -> Option<&'a Node> {
+        let named = self.name_cache.get(name)?;
+        let mut scope = owner;
+        for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
+            if let Some((node, field)) = self.java_member_field(scope, named) {
+                return self.java_type(node, &field.ty);
+            }
+            scope = self.java_enclosing_type(scope)?;
+        }
+        None
+    }
+
+    fn java_member_field(&self, scope: &'a Node, named: &[&'a Node]) -> Option<(&'a Node, &Field)> {
+        let mut visited = HashSet::new();
+        let mut pending = vec![scope];
+        while let Some(owner) = pending.pop() {
+            if !visited.insert(owner.id.as_str()) || visited.len() > super::MAX_SCOPE_OWNER_DEPTH {
+                return None;
+            }
+            for node in named.iter().copied().filter(|node| {
+                node.kind == NodeKind::Field
+                    && node
+                        .qualified_name
+                        .rsplit_once("::")
+                        .is_some_and(|(prefix, _)| prefix == owner.qualified_name)
+                    && node
+                        .parent_id
+                        .as_deref()
+                        .is_none_or(|parent| parent == owner.id)
+            }) {
+                let Some(field) = self.java.field(node) else {
+                    continue;
+                };
+                // Private fields are not inherited; package-private ones only
+                // within their package.
+                let inherited = owner.id != scope.id;
+                if inherited
+                    && node.visibility == Visibility::Private
+                    && owner.kind != NodeKind::Interface
+                    && (field.is_private
+                        || self.java.package(&owner.file_path)
+                            != self.java.package(&scope.file_path))
+                {
+                    continue;
+                }
+                return Some((node, field));
+            }
+            let hierarchy = self.java.hierarchy(owner)?;
+            pending.extend(
+                hierarchy
+                    .interfaces
+                    .iter()
+                    .rev()
+                    .filter_map(|name| self.java_type(owner, name)),
+            );
+            // The superclass is searched before the interfaces.
+            pending.extend(self.java_superclass(owner));
+        }
+        None
     }
 
     fn java_type(&self, context: &Node, spelling: &str) -> Option<&'a Node> {
@@ -401,7 +538,25 @@ impl<'a> ReferenceResolver<'a> {
                 false,
             ),
             Receiver::Value(ty) => (self.java_type(owner, ty)?, false),
-            Receiver::Type(ty) => (self.java_type(owner, ty)?, true),
+            // An upper-case simple name can also be an inherited constant.
+            Receiver::Type(ty) => match self.java_type(owner, ty) {
+                Some(start) => (start, true),
+                None if !ty.contains('.') => (self.java_field_type(owner, ty)?, false),
+                None => return None,
+            },
+            Receiver::Field(field) => (self.java_field_type(owner, field)?, false),
+            Receiver::Outer(qualifier) => {
+                let outer = self.java_type(owner, qualifier)?;
+                let mut enclosing = owner;
+                for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
+                    if enclosing.id == outer.id {
+                        break;
+                    }
+                    enclosing = self.java_enclosing_type(enclosing)?;
+                }
+                (enclosing.id == outer.id).then_some(outer)?;
+                (outer, false)
+            }
             Receiver::Result(invocation, method) => {
                 let target = self.java_invocation_target(owner, method, invocation)?;
                 let returns = self.java.method(target)?.returns.as_deref()?;
@@ -414,7 +569,7 @@ impl<'a> ReferenceResolver<'a> {
     fn java_method_target(
         &self,
         start: &'a Node,
-        caller: &Node,
+        caller: &'a Node,
         name: &str,
         arguments: Option<&[Option<String>]>,
         static_only: bool,
@@ -425,6 +580,7 @@ impl<'a> ReferenceResolver<'a> {
         let mut candidates = Vec::new();
         let mut next = Some(start);
         let mut interfaces = Vec::new();
+        let caller_top = self.java_top_level(caller).id.as_str();
         while let Some(owner) = next {
             if !visited.insert(owner.id.as_str()) || visited.len() > super::MAX_SCOPE_OWNER_DEPTH {
                 return None;
@@ -443,7 +599,7 @@ impl<'a> ReferenceResolver<'a> {
                     continue;
                 };
                 if (static_only && !method.is_static)
-                    || (method.is_private && caller.id != owner.id)
+                    || (method.is_private && self.java_top_level(owner).id != caller_top)
                     || (node.visibility == Visibility::Private
                         && owner.kind != NodeKind::Interface
                         && self.java.package(&caller.file_path)

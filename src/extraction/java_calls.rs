@@ -3,7 +3,14 @@
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
+use crate::types::NodeKind;
+
 const PREFIX: &str = "<java-call:";
+
+/// Receiver chains deeper than this are recorded as [`Receiver::Unknown`]:
+/// every link nests the evidence of the links before it, so an unbounded
+/// builder chain would grow quadratically in storage.
+pub(crate) const MAX_CHAIN_DEPTH: usize = 8;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Receiver {
@@ -12,6 +19,11 @@ pub(crate) enum Receiver {
     Value(String),
     Type(String),
     Result(Box<Invocation>, String),
+    /// A simple name with no lexical binding: a field the enclosing types
+    /// inherit, resolved against their hierarchies.
+    Field(String),
+    /// A qualified `Outer.this`.
+    Outer(String),
     Unknown,
 }
 
@@ -22,9 +34,13 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
+    /// Prefixes `spelling` with this evidence. Should serialization fail, the
+    /// bare spelling is kept and resolves as a reference without evidence.
     pub fn encode(&self, spelling: &str) -> String {
-        let evidence = serde_json::to_string(self).expect("Java call evidence is serializable");
-        format!("{PREFIX}{evidence}>::{spelling}")
+        serde_json::to_string(self).map_or_else(
+            |_| spelling.to_string(),
+            |evidence| format!("{PREFIX}{evidence}>::{spelling}"),
+        )
     }
 
     pub fn decode(reference: &str) -> Option<Self> {
@@ -33,6 +49,7 @@ impl Invocation {
     }
 }
 
+/// The reference as written in the source, without its call evidence.
 pub(crate) fn spelling(reference: &str) -> &str {
     reference
         .strip_prefix(PREFIX)
@@ -67,4 +84,54 @@ pub(crate) fn type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Node kinds whose declarations Java call resolution reads: packages and
+/// imports to name types, type headers for the hierarchy, and method and
+/// field declarations for overloads, return types and field types.
+const SURFACE_KINDS: &[NodeKind] = &[
+    NodeKind::Package,
+    NodeKind::Use,
+    NodeKind::Class,
+    NodeKind::InnerClass,
+    NodeKind::Interface,
+    NodeKind::Enum,
+    NodeKind::Method,
+    NodeKind::AbstractMethod,
+    NodeKind::Field,
+];
+
+/// One comparable entry of a Java file's resolution surface, or `None` for a
+/// node that resolution does not read.
+pub(crate) fn surface_key(
+    kind: &NodeKind,
+    qualified_name: &str,
+    signature: Option<&str>,
+) -> Option<String> {
+    SURFACE_KINDS.contains(kind).then(|| {
+        format!(
+            "{}\u{1f}{qualified_name}\u{1f}{}",
+            kind.as_str(),
+            signature.unwrap_or_default()
+        )
+    })
+}
+
+/// The sorted resolution surface of a file's extracted nodes. A change to it
+/// can rebind calls made from other files, through a superclass, interface,
+/// return type or field type; a body-only edit leaves it unchanged.
+pub(crate) fn surface(nodes: &[crate::types::Node]) -> Vec<String> {
+    let mut keys: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| surface_key(&node.kind, &node.qualified_name, node.signature.as_deref()))
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Whether a path is a Java source file.
+pub(crate) fn is_java_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension == "java")
 }

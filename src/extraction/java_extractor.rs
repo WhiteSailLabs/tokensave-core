@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
-use super::java_calls::{type_name, Invocation, Receiver};
+use super::java_calls::{type_name, Invocation, Receiver, MAX_CHAIN_DEPTH};
 use crate::extraction::complexity::{count_complexity, JAVA_COMPLEXITY};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
@@ -1957,7 +1957,7 @@ impl JavaExtractor {
             && local.is_none()
             && !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"))
         {
-            name = Self::invocation_evidence(state, invocation).encode(&name);
+            name = Self::invocation_evidence(state, invocation, 0).encode(&name);
         }
         state.unresolved_refs.push(UnresolvedRef {
             from_node_id: caller.to_string(),
@@ -1969,7 +1969,7 @@ impl JavaExtractor {
         });
     }
 
-    fn invocation_evidence(state: &ExtractionState, node: TsNode<'_>) -> Invocation {
+    fn invocation_evidence(state: &ExtractionState, node: TsNode<'_>, depth: usize) -> Invocation {
         let object = node.child_by_field_name("object");
         let receiver = if Self::has_child_of_kind(node, "super") {
             Receiver::Super(
@@ -1978,7 +1978,9 @@ impl JavaExtractor {
                     .map(|o| state.node_text(o)),
             )
         } else {
-            object.map_or(Receiver::Enclosing, |o| Self::call_receiver(state, o))
+            object.map_or(Receiver::Enclosing, |o| {
+                Self::call_receiver(state, o, depth)
+            })
         };
         let arguments = node
             .child_by_field_name("arguments")
@@ -1995,7 +1997,10 @@ impl JavaExtractor {
         }
     }
 
-    fn call_receiver(state: &ExtractionState, object: TsNode<'_>) -> Receiver {
+    fn call_receiver(state: &ExtractionState, object: TsNode<'_>, depth: usize) -> Receiver {
+        if depth >= MAX_CHAIN_DEPTH {
+            return Receiver::Unknown;
+        }
         match object.kind() {
             "this" => Receiver::Enclosing,
             "super" => Receiver::Super(None),
@@ -2004,21 +2009,34 @@ impl JavaExtractor {
                     .child_by_field_name("name")
                     .map_or(Receiver::Unknown, |name| {
                         Receiver::Result(
-                            Box::new(Self::invocation_evidence(state, object)),
+                            Box::new(Self::invocation_evidence(state, object, depth + 1)),
                             state.node_text(name),
                         )
                     })
             }
-            "parenthesized_expression" => object
-                .named_child(0)
-                .map_or(Receiver::Unknown, |inner| Self::call_receiver(state, inner)),
+            "parenthesized_expression" => {
+                object.named_child(0).map_or(Receiver::Unknown, |inner| {
+                    Self::call_receiver(state, inner, depth + 1)
+                })
+            }
+            "field_access"
+                if object
+                    .child_by_field_name("field")
+                    .is_some_and(|field| field.kind() == "this") =>
+            {
+                // `Outer.this`: the qualifier names an enclosing type.
+                object
+                    .child_by_field_name("object")
+                    .filter(|qualifier| Self::is_type_shaped(state, *qualifier))
+                    .map_or(Receiver::Unknown, |qualifier| {
+                        Receiver::Outer(state.node_text(qualifier))
+                    })
+            }
             "identifier" | "field_access" => {
                 if let Some(ty) = Self::expression_type(state, object) {
                     return Receiver::Value(ty);
                 }
                 let text = state.node_text(object);
-                // Only a type-shaped name with no lexical variable binding is
-                // eligible for static lookup. The resolver still checks visibility.
                 let mut root = object;
                 while root.kind() == "field_access" {
                     let Some(next) = root.child_by_field_name("object") else {
@@ -2026,24 +2044,85 @@ impl JavaExtractor {
                     };
                     root = next;
                 }
-                if root.kind() == "identifier"
-                    && text
-                        .rsplit('.')
-                        .next()
-                        .is_some_and(|part| part.starts_with(char::is_uppercase))
-                    && text.split('.').all(|part| {
-                        part.chars()
-                            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                    })
-                    && Self::receiver_declared_type(state, root, &state.node_text(root)).is_none()
-                {
-                    Receiver::Type(text)
-                } else {
-                    Receiver::Unknown
+                if root.kind() != "identifier" {
+                    return Receiver::Unknown;
+                }
+                match Self::receiver_declared_type(state, root, &state.node_text(root)) {
+                    // A `var` whose initializer is not a constructor has the
+                    // static type of that initializer.
+                    Some(binding) if root == object => binding
+                        .child_by_field_name("value")
+                        .filter(|_| matches!(binding.kind(), "variable_declarator" | "resource"))
+                        .map_or(Receiver::Unknown, |value| {
+                            Self::call_receiver(state, value, depth + 1)
+                        }),
+                    // Only a type-shaped name with no lexical variable binding
+                    // is eligible for static lookup. The resolver still checks
+                    // visibility.
+                    None if Self::is_type_shaped(state, object) => Receiver::Type(text),
+                    // A simple name with no lexical binding is a field that an
+                    // enclosing type declares or inherits.
+                    None if root == object
+                        && !Self::binds_pattern_variable(state, object, &text) =>
+                    {
+                        Receiver::Field(text)
+                    }
+                    _ => Receiver::Unknown,
                 }
             }
             _ => Self::expression_type(state, object).map_or(Receiver::Unknown, Receiver::Value),
         }
+    }
+
+    /// Whether a pattern (`o instanceof Foo name`, `case Foo(var name)`) in
+    /// the member around `node` declares `name`. Pattern scope is flow
+    /// sensitive, so any such declaration rules out a field.
+    fn binds_pattern_variable(state: &ExtractionState, node: TsNode<'_>, name: &str) -> bool {
+        fn declares(state: &ExtractionState, node: TsNode<'_>, name: &str) -> bool {
+            let bound = match node.kind() {
+                "instanceof_expression" => node.child_by_field_name("name"),
+                "type_pattern" | "record_pattern_component" => {
+                    let mut cursor = node.walk();
+                    let last = node.named_children(&mut cursor).last();
+                    last.filter(|last| last.kind() == "identifier")
+                }
+                _ => None,
+            };
+            if bound.is_some_and(|bound| state.node_text(bound) == name) {
+                return true;
+            }
+            let mut cursor = node.walk();
+            let found = node
+                .named_children(&mut cursor)
+                .any(|child| declares(state, child, name));
+            found
+        }
+        std::iter::successors(Some(node), TsNode::parent)
+            .find(|ancestor| {
+                matches!(
+                    ancestor.kind(),
+                    "method_declaration"
+                        | "constructor_declaration"
+                        | "static_initializer"
+                        | "class_body"
+                )
+            })
+            .is_some_and(|member| declares(state, member, name))
+    }
+
+    /// A dotted name whose last segment starts upper-case, like a type.
+    fn is_type_shaped(state: &ExtractionState, node: TsNode<'_>) -> bool {
+        if !matches!(node.kind(), "identifier" | "field_access") {
+            return false;
+        }
+        let text = state.node_text(node);
+        text.rsplit('.')
+            .next()
+            .is_some_and(|part| part.starts_with(char::is_uppercase))
+            && text.split('.').all(|part| {
+                part.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            })
     }
 
     fn expression_type(state: &ExtractionState, node: TsNode<'_>) -> Option<String> {

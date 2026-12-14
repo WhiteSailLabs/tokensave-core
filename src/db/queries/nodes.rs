@@ -1071,7 +1071,10 @@ impl Database {
     /// parameter lists. The Swift extractor caps them at
     /// `MAX_DECL_SIGNATURE_CHARS`, so these rows stay bounded as well.
     /// Java type and method signatures supply superclass and interface names,
-    /// overload parameter lists, and the return type of chained calls.
+    /// overload parameter lists, and the return type of chained calls. A Java
+    /// field stores its whole declaration, initializer included, so only its
+    /// first 512 characters are loaded: the modifiers, type and name that
+    /// precede the initializer.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1093,7 +1096,9 @@ impl Database {
                          WHEN file_path LIKE '%.java'
                               AND kind IN ('class', 'inner_class', 'interface', 'enum',
                                            'method', 'abstract_method')
-                         THEN signature END AS signature,
+                         THEN signature
+                         WHEN file_path LIKE '%.java' AND kind = 'field'
+                         THEN substr(signature, 1, 512) END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
                 (),
@@ -1141,6 +1146,36 @@ impl Database {
                 qualified_name: row.get::<String>(2).unwrap_or_default(),
             });
         }
+        Ok(out)
+    }
+
+    /// The sorted Java resolution surface of a file's stored nodes; compare it
+    /// with [`crate::extraction::java_calls::surface`] of the re-extracted ones.
+    pub(crate) async fn java_surface_by_file(&self, file_path: &str) -> Result<Vec<String>> {
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT kind, qualified_name, signature FROM nodes WHERE file_path = ?1",
+                params![file_path],
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query Java declarations: {e}"),
+                operation: "java_surface_by_file".to_string(),
+            })?;
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next().await {
+            let Ok(kind) = row.get::<String>(0).unwrap_or_default().parse::<NodeKind>() else {
+                continue;
+            };
+            let signature = row.get::<Option<String>>(2).ok().flatten();
+            out.extend(crate::extraction::java_calls::surface_key(
+                &kind,
+                &row.get::<String>(1).unwrap_or_default(),
+                signature.as_deref(),
+            ));
+        }
+        out.sort_unstable();
         Ok(out)
     }
 
