@@ -55,7 +55,7 @@ lang-wgsl = []
 lang-hlsl = ["dep:tree-sitter-hlsl"]
 lang-systemverilog = ["dep:tree-sitter-systemverilog"]
 lang-vhdl = ["dep:tree-sitter-vhdl"]
-lang-abap = ["dep:tree-sitter-abap-sqry"]
+lang-abap = ["dep:regex", "dep:tree-sitter-abap-sqry"]
 lang-metal = []
 lang-cuda = []
 lang-markdown = []
@@ -121,6 +121,7 @@ tree-sitter-css = { version = "0.25", optional = true }
 tree-sitter-vhdl = { version = "1.4", optional = true }
 # SAP ABAP grammar (MIT, mkoval1/tree-sitter-abap packaged by the sqry project).
 tree-sitter-abap-sqry = { version = "=33.0.1", optional = true }
+regex = { version = "1", optional = true }
 roxmltree = { version = "0.21", default-features = false, features = ["std", "positions"] }
 sqlparser = { version = "0.62", default-features = false, features = ["std", "visitor"] }
 

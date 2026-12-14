@@ -917,12 +917,29 @@ impl Database {
                 message: format!("failed to query by qualified_name fallback: {e}"),
                 operation: "get_nodes_by_qualified_name".to_string(),
             })?;
-        collect_rows(
+        let fallback = collect_rows(
             &mut fallback_rows,
             row_to_node,
             "get_nodes_by_qualified_name",
         )
-        .await
+        .await?;
+        if !fallback.is_empty() || qname.contains("::") {
+            return Ok(fallback);
+        }
+        let folded = qname.to_ascii_lowercase();
+        if folded == qname {
+            return Ok(fallback);
+        }
+        // ABAP extraction stores bare names in their lowercase spelling.
+        // Keep exact matches authoritative for case-sensitive languages.
+        let mut nodes = self.get_nodes_by_name(&folded).await?;
+        nodes.retain(|node| {
+            std::path::Path::new(&node.file_path)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("abap"))
+        });
+        nodes.truncate(50);
+        Ok(nodes)
     }
 
     /// Returns nodes ranked by edge count for a given edge kind and direction,

@@ -70,6 +70,37 @@ INTERFACE zif_greeter PUBLIC.
 ENDINTERFACE.
 ";
 
+const PDF_CLASS: &str = "\
+CLASS zcl_pdf DEFINITION PUBLIC.
+  PUBLIC SECTION.
+    CLASS-METHODS create RETURNING VALUE(ro_pdf) TYPE REF TO zcl_pdf.
+    METHODS add_page.
+ENDCLASS.
+CLASS zcl_pdf IMPLEMENTATION.
+  METHOD create.
+    DATA(ls_page) = VALUE ty_page( content = '' ).
+    CREATE OBJECT ro_pdf.
+  ENDMETHOD.
+  METHOD add_page.
+  ENDMETHOD.
+ENDCLASS.
+";
+
+const PDF_DEMO: &str = "\
+CLASS zcl_pdf_demo DEFINITION PUBLIC.
+  PUBLIC SECTION.
+    METHODS run.
+ENDCLASS.
+CLASS zcl_pdf_demo IMPLEMENTATION.
+  METHOD run.
+    DATA(lo_pdf) = zcl_pdf=>create( ).
+    lo_pdf->add_page( ).
+    DATA(lv_text) = zcl_pdf=>description.
+    zcl_other=>create( ).
+  ENDMETHOD.
+ENDCLASS.
+";
+
 const FUNCTION_MODULE: &str = "\
 FUNCTION z_send_mail.
   DATA lv_text TYPE string.
@@ -201,7 +232,7 @@ fn method_and_function_calls_are_references() {
     let result = extract("src/zcl_derived.clas.abap", DERIVED_CLASS);
     let calls = call_names(&result);
     assert!(calls.contains(&"run"), "{calls:?}");
-    assert!(calls.contains(&"log_message"), "{calls:?}");
+    assert!(calls.contains(&"zcl_logger::log_message"), "{calls:?}");
     assert!(calls.contains(&"z_send_mail"), "{calls:?}");
     assert!(
         !calls.contains(&"lv_dynamic"),
@@ -269,6 +300,48 @@ ENDCLASS.
     find(&result, NodeKind::Method, "go");
 }
 
+#[test]
+fn class_interfaces_support_chains_comments_and_mixed_case() {
+    let source = r#"CLASS lcl_example DEFINITION.
+  PUBLIC SECTION.
+    INTERFACES zif_one.
+    interfaces: ZIF_TWO, " explanatory comment with a period.
+                zif_three.
+    "! INTERFACES zif_ignored.
+ENDCLASS.
+"#;
+    let result = extract("src/zlocal.prog.abap", source);
+    let class = find(&result, NodeKind::Class, "lcl_example");
+    let interfaces: Vec<_> = result
+        .unresolved_refs
+        .iter()
+        .filter(|reference| reference.reference_kind == EdgeKind::Implements)
+        .map(|reference| {
+            assert_eq!(reference.from_node_id, class.id);
+            reference.reference_name.as_str()
+        })
+        .collect();
+    assert_eq!(interfaces, ["zif_one", "zif_two", "zif_three"]);
+}
+
+#[test]
+fn recovering_a_chained_interface_constant_does_not_rename_the_interface() {
+    let source = "\
+INTERFACE zif_steps PUBLIC.
+  CONSTANTS: BEGIN OF gc_step,
+      early TYPE i VALUE 1,
+      later TYPE i VALUE 2,
+    END OF gc_step.
+  METHODS run.
+ENDINTERFACE.
+";
+    let result = extract("src/zif_steps.intf.abap", source);
+    find(&result, NodeKind::Interface, "zif_steps");
+    assert!(find(&result, NodeKind::Method, "run")
+        .qualified_name
+        .ends_with("::zif_steps::run"));
+}
+
 async fn fixture() -> (TempDir, TokenSave) {
     let dir = TempDir::new().unwrap();
     let project = dir.path();
@@ -281,12 +354,71 @@ async fn fixture() -> (TempDir, TokenSave) {
         ("zif_greeter.intf.abap", INTERFACE),
         ("zfg_mail.fugr.z_send_mail.abap", FUNCTION_MODULE),
         ("zdemo.prog.abap", REPORT),
+        ("zcl_pdf.clas.abap", PDF_CLASS),
+        ("zcl_pdf_demo.clas.abap", PDF_DEMO),
+        (
+            "zcl_consumer.clas.abap",
+            "CLASS zcl_consumer DEFINITION.\nPUBLIC SECTION.\nINTERFACES ZIF_GREETER.\nENDCLASS.\n",
+        ),
     ] {
         fs::write(src.join(name), source).unwrap();
     }
     let cg = TokenSave::init(project).await.unwrap();
     cg.index_all().await.unwrap();
     (dir, cg)
+}
+
+#[tokio::test]
+async fn functional_and_instance_calls_resolve_without_matching_attributes_or_other_classes() {
+    let (_dir, cg) = fixture().await;
+    let nodes = cg.get_all_nodes().await.unwrap();
+    let demo = nodes
+        .iter()
+        .find(|node| node.qualified_name.ends_with("::zcl_pdf_demo::run"))
+        .unwrap();
+    let create = nodes
+        .iter()
+        .find(|node| node.qualified_name.ends_with("::zcl_pdf::create"))
+        .unwrap();
+    let add_page = nodes
+        .iter()
+        .find(|node| node.qualified_name.ends_with("::zcl_pdf::add_page"))
+        .unwrap();
+    let outbound = cg.get_outgoing_edges(&demo.id).await.unwrap();
+    let calls: Vec<_> = outbound
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls
+        .iter()
+        .any(|edge| edge.target == create.id && edge.line == Some(6)));
+    assert!(calls
+        .iter()
+        .any(|edge| edge.target == add_page.id && edge.line == Some(7)));
+}
+
+#[tokio::test]
+async fn abap_implements_resolves_and_graph_lookup_accepts_uppercase() {
+    let (_dir, cg) = fixture().await;
+    let form = cg.get_nodes_by_qualified_name("LOG_IT").await.unwrap();
+    assert!(form
+        .iter()
+        .any(|node| node.name == "log_it" && node.kind == NodeKind::Function));
+    let consumer = cg
+        .get_nodes_by_qualified_name("ZCL_CONSUMER")
+        .await
+        .unwrap();
+    let interface = cg.get_nodes_by_qualified_name("ZIF_GREETER").await.unwrap();
+    let edges = cg.get_outgoing_edges(&consumer[0].id).await.unwrap();
+    assert!(edges
+        .iter()
+        .any(|edge| edge.kind == EdgeKind::Implements && edge.target == interface[0].id));
+    assert!(!cg
+        .get_nodes_by_qualified_name("ZCL_PDF_DEMO::RUN")
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

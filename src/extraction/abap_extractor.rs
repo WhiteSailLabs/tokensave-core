@@ -20,16 +20,17 @@
 ///
 /// The grammar does not cover the whole language. It has no rule for
 /// `FORM`/`PERFORM`, which it parses as macro calls; this extractor
-/// recognises them from that shape. Statements it cannot parse, such as
-/// `INTERFACES`, `CALL METHOD`, string templates and chained `DATA:`
-/// declarations after the first name, become error nodes and are skipped.
+/// recognises them from that shape. It also recovers class `INTERFACES`
+/// declarations and normalizes empty literals and inline `DATA` assignments
+/// before parsing. Unsupported statements may still become error nodes.
 /// RAP behaviour definitions and CDS views are not covered.
 ///
 /// ABAP is case-insensitive, and the grammar's tokens carry their leading
 /// whitespace, so every name this extractor emits is trimmed and
 /// lower-cased: `ZCL_Foo` and `zcl_foo` name one class.
-use std::time::Instant;
+use std::{sync::LazyLock, time::Instant};
 
+use regex::Regex;
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::extraction::ts_state::ExtractionState;
@@ -47,6 +48,37 @@ const PERFORM_KEYWORD: &str = "perform";
 
 /// Keyword that opens a method implementation.
 const METHOD_KEYWORD: &str = "METHOD";
+
+// Keep strings and comments opaque so normalization never rewrites their
+// contents. Only the two constructs that hide subsequent AST nodes are changed.
+static PARSER_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?mx)
+            ^\*[^\r\n]* | "[^\r\n]*                # comments
+          | '(?:''|[^'\r\n])*'                     # single-quoted literal
+          | \x60(?:\x60\x60|[^\x60\r\n])*\x60      # backtick literal
+          | \|(?:\\.|[^|\\\r\n])*\|                # template
+          | (?i:\bDATA)\(([A-Za-z_][A-Za-z_0-9]*)\)[\x20\t]*=
+        "#,
+    )
+    .unwrap_or_else(|error| panic!("invalid ABAP normalization pattern: {error}"))
+});
+
+fn parser_source(source: &str) -> Vec<u8> {
+    let mut bytes = source.as_bytes().to_vec();
+    for token in PARSER_TOKENS.captures_iter(source) {
+        let Some(whole) = token.get(0) else { continue };
+        if whole.as_str() == "''" {
+            // The grammar can consume following methods while looking for an
+            // end quote. Use an opaque expression with the same byte length.
+            bytes[whole.range()].copy_from_slice(b"0 ");
+        } else if let Some(name) = token.get(1) {
+            bytes[whole.start()..name.start()].fill(b' ');
+            bytes[name.end()] = b' ';
+        }
+    }
+    bytes
+}
 
 /// Extracts code graph nodes and edges from ABAP sources.
 pub struct AbapExtractor;
@@ -91,7 +123,7 @@ impl AbapExtractor {
             .set_language(&language)
             .map_err(|e| format!("failed to load ABAP grammar: {e}"))?;
         parser
-            .parse(source, None)
+            .parse(parser_source(source), None)
             .ok_or_else(|| "tree-sitter parse returned None".to_string())
     }
 
@@ -185,7 +217,10 @@ impl AbapExtractor {
                 Self::visit_scope(state, node, NodeKind::Impl, Visibility::Pub);
             }
             "interface_declaration" => {
-                Self::visit_scope(state, node, NodeKind::Interface, Visibility::Pub);
+                // In an error-recovered declaration the name field can point
+                // at a member instead of the identifier in the header.
+                let name = Self::declaration_name_after(state, node, "interface");
+                Self::visit_scope_named(state, node, NodeKind::Interface, name, Visibility::Pub);
             }
             "public_section" => Self::visit_children(state, node, &Visibility::Pub),
             "protected_section" | "private_section" => {
@@ -212,7 +247,19 @@ impl AbapExtractor {
                 }
             }
             "call_function" => Self::visit_call_function(state, node),
-            "call_method_static" | "call_method_instance" => {
+            "call_method_static" => {
+                Self::visit_static_call(state, node, "class_name", "method_name");
+            }
+            // A functional static call in an expression can be represented as
+            // an attribute access followed by a separate argument list.
+            "attribute_access_static"
+                if state.source.get(node.end_byte()..).is_some_and(|tail| {
+                    tail.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'(')
+                }) =>
+            {
+                Self::visit_static_call(state, node, "class", "attribute");
+            }
+            "call_method_instance" => {
                 if let Some(method) = node.child_by_field_name("method_name") {
                     let name = Self::name_of(state, method);
                     Self::push_call(state, node, name);
@@ -224,6 +271,13 @@ impl AbapExtractor {
                         Self::push_call(state, node, form);
                     }
                 }
+            }
+            "name"
+                if node.parent().is_some_and(|parent| parent.is_error())
+                    && Self::in_kind(state, &NodeKind::Class)
+                    && Self::name_of(state, node) == "interfaces" =>
+            {
+                Self::visit_interfaces(state, node);
             }
             _ => Self::visit_children(state, node, visibility),
         }
@@ -243,6 +297,29 @@ impl AbapExtractor {
         })?;
         let name = Self::name_of(state, name_node);
         (!name.is_empty()).then_some(name)
+    }
+
+    fn declaration_name_after(
+        state: &ExtractionState,
+        node: TsNode<'_>,
+        keyword: &str,
+    ) -> Option<String> {
+        let text = state.node_text(node);
+        let mut words = text.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+        {
+            if let Some(name) = words.next().map(|word| word.trim_end_matches('.')) {
+                if matches!(
+                    name.as_bytes().first(),
+                    Some(b'a'..=b'z' | b'A'..=b'Z' | b'/')
+                ) {
+                    return Some(name.to_ascii_lowercase());
+                }
+            }
+        }
+        Self::declared_name(state, node)
     }
 
     /// For a `macro_include`, the lower-cased macro name (`form`,
@@ -512,6 +589,75 @@ impl AbapExtractor {
             column: node.start_position().column as u32,
             file_path: state.file_path.clone(),
         });
+    }
+
+    fn visit_static_call(state: &mut ExtractionState, node: TsNode<'_>, owner: &str, method: &str) {
+        if let (Some(owner), Some(method)) = (
+            node.child_by_field_name(owner),
+            node.child_by_field_name(method),
+        ) {
+            let name = format!(
+                "{}::{}",
+                Self::name_of(state, owner),
+                Self::name_of(state, method)
+            );
+            Self::push_call(state, node, name);
+        }
+        Self::visit_children(state, node, &Visibility::Pub);
+    }
+
+    /// The grammar keeps the INTERFACES keyword as a name inside an error
+    /// node. Read the rest of that declaration, including chained names.
+    fn visit_interfaces(state: &mut ExtractionState, keyword: TsNode<'_>) {
+        let line_prefix = &state.source[..keyword.start_byte()];
+        let line_prefix = line_prefix
+            .rsplit(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        if !matches!(
+            line_prefix.iter().rfind(|byte| !byte.is_ascii_whitespace()),
+            None | Some(b'.')
+        ) {
+            return;
+        }
+        let Ok(source) = std::str::from_utf8(&state.source[keyword.end_byte()..]) else {
+            return;
+        };
+        let mut declaration = String::new();
+        for line in source.lines() {
+            let code = line.split('"').next().unwrap_or_default();
+            if let Some((before, _)) = code.split_once('.') {
+                declaration.push_str(before);
+                break;
+            }
+            declaration.push_str(code);
+            declaration.push(' ');
+        }
+        let chained = declaration.trim_start().starts_with(':');
+        let names = declaration.trim_start().trim_start_matches(':').split(',');
+        let Some(class) = state.parent_node_id().map(str::to_string) else {
+            return;
+        };
+        for entry in names.take(if chained { usize::MAX } else { 1 }) {
+            let Some(name) = entry.split_whitespace().next().filter(|name| {
+                name.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/'))
+            }) else {
+                continue;
+            };
+            state.unresolved_refs.push(UnresolvedRef {
+                from_node_id: class.clone(),
+                reference_name: name.to_ascii_lowercase(),
+                reference_kind: EdgeKind::Implements,
+                line: keyword.start_position().row as u32,
+                column: keyword.start_position().column as u32,
+                file_path: state.file_path.clone(),
+            });
+        }
     }
 }
 
