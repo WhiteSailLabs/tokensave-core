@@ -322,6 +322,95 @@ impl JavaExtractor {
     /// Extract a class declaration.
     fn visit_class(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
+        let id = Self::push_class_node(state, node, &name);
+
+        // Extract extends/implements.
+        Self::extract_superclass(state, node, &id);
+        Self::extract_super_interfaces(state, node, &id);
+
+        // Extract generic type parameters.
+        Self::extract_type_parameters(state, node, &id);
+
+        Self::visit_class_body(state, name, id, node.child_by_field_name("body"));
+    }
+
+    /// Visits an anonymous class (`new Type() { ... }`) as a class named
+    /// `<anonymous>` that holds the methods of its body.
+    fn visit_anonymous_class(state: &mut ExtractionState, creation: TsNode<'_>, body: TsNode<'_>) {
+        let name = "<anonymous>".to_string();
+        let id = Self::push_class_node(state, creation, &name);
+        Self::visit_class_body(state, name, id, Some(body));
+    }
+
+    /// Visits the members of a class body with the class on the node stack.
+    fn visit_class_body(
+        state: &mut ExtractionState,
+        name: String,
+        id: String,
+        body: Option<TsNode<'_>>,
+    ) {
+        state.node_stack.push((name, id));
+        state.class_depth += 1;
+        if let Some(body) = body {
+            Self::visit_children(state, body);
+        }
+        state.class_depth -= 1;
+        state.node_stack.pop();
+    }
+
+    /// Visits the local and anonymous classes in a method or constructor body,
+    /// scoped under that member. `extract_call_sites` skips their bodies.
+    fn visit_body_classes(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        owner_name: &str,
+        owner_id: &str,
+    ) {
+        let mut cursor = node.walk();
+        if !cursor.goto_first_child() {
+            return;
+        }
+        loop {
+            let child = cursor.node();
+            match child.kind() {
+                "class_declaration" => {
+                    Self::with_owner(state, owner_name, owner_id, |state| {
+                        Self::visit_class(state, child);
+                    });
+                }
+                "class_body" if node.kind() == "object_creation_expression" => {
+                    Self::with_owner(state, owner_name, owner_id, |state| {
+                        Self::visit_anonymous_class(state, node, child);
+                    });
+                }
+                "method_declaration" | "constructor_declaration" => {}
+                _ => Self::visit_body_classes(state, child, owner_name, owner_id),
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+
+    /// Runs `visit` with a method or constructor as the enclosing scope of
+    /// the classes it declares.
+    fn with_owner(
+        state: &mut ExtractionState,
+        owner_name: &str,
+        owner_id: &str,
+        visit: impl FnOnce(&mut ExtractionState),
+    ) {
+        state
+            .node_stack
+            .push((owner_name.to_string(), owner_id.to_string()));
+        visit(state);
+        state.node_stack.pop();
+    }
+
+    /// Pushes a class or inner class node for `node` and its `Contains` edge
+    /// from the enclosing scope, returning the node ID.
+    fn push_class_node(state: &mut ExtractionState, node: TsNode<'_>, name: &str) -> String {
+        let name = name.to_string();
         let visibility = Self::extract_java_visibility(node, state);
         let docstring = Self::extract_java_docstring(state, node);
         let signature = Some(Self::extract_declaration_signature(state, node));
@@ -382,22 +471,7 @@ impl JavaExtractor {
                 resolved_by: None,
             });
         }
-
-        // Extract extends/implements.
-        Self::extract_superclass(state, node, &id);
-        Self::extract_super_interfaces(state, node, &id);
-
-        // Extract generic type parameters.
-        Self::extract_type_parameters(state, node, &id);
-
-        // Visit class body.
-        state.node_stack.push((name, id));
-        state.class_depth += 1;
-        if let Some(body) = node.child_by_field_name("body") {
-            Self::visit_children(state, body);
-        }
-        state.class_depth -= 1;
-        state.node_stack.pop();
+        id
     }
 
     /// Extract an interface declaration.
@@ -696,7 +770,7 @@ impl JavaExtractor {
         let graph_node = Node {
             id: id.clone(),
             kind,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -746,6 +820,7 @@ impl JavaExtractor {
         if has_body {
             Self::extract_call_sites(state, node, &id);
             Self::extract_receiver_typed_calls(state, node, &id);
+            Self::visit_body_classes(state, node, &name, &id);
         }
     }
 
@@ -766,7 +841,7 @@ impl JavaExtractor {
         let graph_node = Node {
             id: id.clone(),
             kind: NodeKind::Constructor,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -812,6 +887,7 @@ impl JavaExtractor {
         // Extract call sites from the constructor body.
         Self::extract_call_sites(state, node, &id);
         Self::extract_receiver_typed_calls(state, node, &id);
+        Self::visit_body_classes(state, node, &name, &id);
     }
 
     /// Extract field declarations. Each `variable_declarator` in the field becomes a Field node.
