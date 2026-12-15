@@ -498,6 +498,16 @@ impl ScanDirPrune {
     /// Whether the walk descends into the directory at `path`, found at
     /// `depth` below the walk root.
     pub(super) fn keeps(&self, path: &Path, depth: usize, is_symlink: bool) -> bool {
+        self.keeps_with_scope(path, depth, is_symlink, false)
+    }
+
+    fn keeps_with_scope(
+        &self,
+        path: &Path,
+        depth: usize,
+        is_symlink: bool,
+        git_tracked: bool,
+    ) -> bool {
         // A linked worktree below the root is a second working tree of the
         // same repository (#865). No include glob re-admits it. The root is
         // exempt: a worktree with an index of its own is a project.
@@ -508,7 +518,7 @@ impl ScanDirPrune {
             .strip_prefix(&self.root)
             .map(|rel| rel.to_string_lossy().replace('\\', "/"));
         if let Ok(rel_str) = &rel_str {
-            if is_excluded_dir(rel_str, &self.config) {
+            if crate::config::directory_excluded(rel_str, &self.config, git_tracked) {
                 return false;
             }
         }
@@ -540,6 +550,14 @@ impl ScanDirPrune {
     /// [`Self::keeps`], and a hidden file name is admitted the same way the
     /// walk admits it. Gitignore rules are not evaluated here.
     pub(super) fn reaches_file(&self, rel: &str) -> bool {
+        self.reaches_file_with_scope(rel, false)
+    }
+
+    pub(super) fn reaches_tracked_file(&self, rel: &str) -> bool {
+        self.reaches_file_with_scope(rel, true)
+    }
+
+    fn reaches_file_with_scope(&self, rel: &str, git_tracked: bool) -> bool {
         let mut end = 0;
         let mut dirs = rel.split('/').collect::<Vec<_>>();
         let Some(name) = dirs.pop() else {
@@ -547,7 +565,11 @@ impl ScanDirPrune {
         };
         for (depth, dir) in dirs.iter().enumerate() {
             end += dir.len() + usize::from(end > 0);
-            if !self.keeps(&self.root.join(&rel[..end]), depth + 1, false) {
+            let path = self.root.join(&rel[..end]);
+            let is_symlink = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
+            if (git_tracked && is_symlink)
+                || !self.keeps_with_scope(&path, depth + 1, is_symlink, git_tracked)
+            {
                 return false;
             }
         }
@@ -1483,11 +1505,22 @@ impl TokenSave {
         // mirroring the removal branch of the full sync (#108).
         let mut touched = TouchedSet::new();
         let mut existing: Vec<String> = Vec::with_capacity(file_paths.len());
+        let mut tracked_prune = None;
+        let mut gitignore_cache = super::WatchIgnore::default();
         for path in file_paths {
             let absolute = project_root.join(&path);
             // A file below a nested Git checkout is outside the scan (#865). Its
             // row is from an earlier index, so it takes the removal branch.
-            if absolute.exists() && !self.is_below_nested_checkout(&path) {
+            if absolute.exists()
+                && !self.is_below_nested_checkout(&path)
+                && (!self.uses_tracked_artifact_policy(&path)
+                    || self.is_tracked_artifact_in_scope(
+                        tracked_prune.get_or_insert_with(|| ScanDirPrune::new(self)),
+                        &mut gitignore_cache,
+                        &path,
+                        &absolute,
+                    ))
+            {
                 // A previously detected source can become unsupported. Targeted
                 // MCP refreshes must remove its old symbols as full sync does.
                 if self.config.language_detection.enabled
@@ -2419,15 +2452,9 @@ impl TokenSave {
         )
     }
 
-    /// Returns a warning message if git-tracked source files were dropped
-    /// only by an ambiguous default `exclude` glob such as `**/build/**`
-    /// (#949).
+    /// Compatibility entry point for the former build-output exclusion warning.
     pub fn warn_tracked_ambiguous_excludes(&self) -> Option<String> {
-        detect_tracked_ambiguous_excludes(
-            &self.project_root,
-            &self.config,
-            &self.registry.supported_extensions(),
-        )
+        None
     }
 
     /// Advances `last_synced_at` on the branch this handle serves.
@@ -2492,6 +2519,7 @@ impl TokenSave {
 
         let mut skipped_map: HashMap<String, usize> = HashMap::new();
         let mut files = self.scan_project_files(&supported_exts, &mut skipped_map);
+        files.extend(self.scan_tracked_artifact_files(&supported_exts, &mut skipped_map));
         if !self.config.force_include.is_empty() {
             files.extend(self.scan_force_included_files(&supported_exts));
             files.sort();
@@ -2550,6 +2578,91 @@ impl TokenSave {
         } else {
             self.scan_files_walkdir(supported_exts, skipped_exts)
         }
+    }
+
+    /// Recover exact Git index entries from default artifact directories. The
+    /// ordinary walk still prunes those directories, including their untracked
+    /// siblings and any output trees below them.
+    pub(super) fn scan_tracked_artifact_files(
+        &self,
+        supported_exts: &[&str],
+        skipped_exts: &mut HashMap<String, usize>,
+    ) -> Vec<String> {
+        let patterns = crate::config::tracked_artifact_patterns(&self.config);
+        if patterns.is_empty() {
+            return Vec::new();
+        }
+        let Some(tracked) = list_git_tracked_files(&self.project_root) else {
+            return Vec::new();
+        };
+        let prune = ScanDirPrune::new(self);
+        let mut ignore = super::WatchIgnore::default();
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        for rel in tracked {
+            if !crate::config::matches_tracked_artifact(&rel, &patterns)
+                || !seen.insert(rel.clone())
+            {
+                continue;
+            }
+            let path = self.project_root.join(&rel);
+            if self.tracked_artifact_in_scope(&prune, &mut ignore, &rel, &path) {
+                files.extend(self.accept_file_with_scope(
+                    &path,
+                    supported_exts,
+                    skipped_exts,
+                    true,
+                ));
+            }
+        }
+        files
+    }
+
+    fn tracked_artifact_in_scope(
+        &self,
+        prune: &ScanDirPrune,
+        ignore: &mut super::WatchIgnore,
+        rel: &str,
+        path: &Path,
+    ) -> bool {
+        lexical_project_rel(path, &self.project_root).is_some()
+            && !rel.contains('\\')
+            && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+            && crate::config::path_exclusion(rel, &self.config, true).is_none()
+            && prune.reaches_tracked_file(rel)
+            && self.gitignore_admits_tracked_file(rel, path, ignore)
+    }
+
+    pub(super) fn is_tracked_artifact_in_scope(
+        &self,
+        prune: &ScanDirPrune,
+        ignore: &mut super::WatchIgnore,
+        rel: &str,
+        path: &Path,
+    ) -> bool {
+        self.uses_tracked_artifact_policy(rel)
+            && self.tracked_artifact_in_scope(prune, ignore, rel, path)
+            && std::fs::metadata(path)
+                .is_ok_and(|metadata| metadata.len() <= self.config.max_file_size)
+            && std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.project_root)
+                .args(["--literal-pathspecs", "ls-files", "-z", "--", rel])
+                .output()
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && output
+                            .stdout
+                            .split(|byte| *byte == 0)
+                            .any(|entry| entry == rel.as_bytes())
+                })
+    }
+
+    pub(super) fn uses_tracked_artifact_policy(&self, rel: &str) -> bool {
+        crate::config::matches_tracked_artifact(
+            rel,
+            &crate::config::tracked_artifact_patterns(&self.config),
+        )
     }
 
     /// Files matched by a `force_include` glob, found without consulting any
@@ -2619,7 +2732,7 @@ impl TokenSave {
         files
     }
 
-    /// Walk using `walkdir`, skipping hidden directories and `target/`.
+    /// Walk using `walkdir`, skipping hidden and excluded directories.
     ///
     /// Hidden (dot-prefixed) entries that match a configured `include` glob
     /// are allowed through despite the default filter.
@@ -2654,7 +2767,7 @@ impl TokenSave {
                     return false;
                 }
                 let name = e.file_name().to_string_lossy();
-                if name.starts_with('.') || name == "target" {
+                if name.starts_with('.') {
                     // The dependency lockfile is the one hidden file admitted
                     // without an include glob: committed by convention and
                     // classified as an artifact by basename downstream.
@@ -2799,10 +2912,23 @@ impl TokenSave {
         supported_exts: &[&str],
         skipped_exts: &mut HashMap<String, usize>,
     ) -> Option<String> {
+        self.accept_file_with_scope(path, supported_exts, skipped_exts, false)
+    }
+
+    pub(super) fn accept_file_with_scope(
+        &self,
+        path: &Path,
+        supported_exts: &[&str],
+        skipped_exts: &mut HashMap<String, usize>,
+        git_tracked: bool,
+    ) -> Option<String> {
         let relative = path.strip_prefix(&self.project_root).ok()?;
         // Normalize to forward slashes so paths are consistent across
         // platforms and between different directory walkers on Windows.
         let rel_str = relative.to_string_lossy().replace('\\', "/");
+        if !git_tracked && is_excluded(&rel_str, &self.config) {
+            return None;
+        }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if !supported_exts.contains(&ext) {
             // Extensionless / oddly-named files are still indexable when a
@@ -2818,7 +2944,6 @@ impl TokenSave {
             let detected = !manifest_match
                 && !lockfile_match
                 && self.config.language_detection.enabled
-                && !is_excluded(&rel_str, &self.config)
                 && std::fs::metadata(path)
                     .is_ok_and(|m| m.is_file() && m.len() <= self.config.max_file_size)
                 && crate::language_detection::detect_file(
@@ -2828,7 +2953,7 @@ impl TokenSave {
                 )
                 .is_some();
             if !manifest_match && !lockfile_match && !detected {
-                if !ext.is_empty() && !is_excluded(&rel_str, &self.config) {
+                if !ext.is_empty() {
                     let ext_lower = ext.to_ascii_lowercase();
                     if !NON_SOURCE_EXTS.contains(&ext_lower.as_str()) {
                         *skipped_exts.entry(ext_lower).or_insert(0) += 1;
@@ -2836,9 +2961,6 @@ impl TokenSave {
                 }
                 return None;
             }
-        }
-        if is_excluded(&rel_str, &self.config) {
-            return None;
         }
         let metadata = std::fs::metadata(path).ok()?;
         if metadata.len() > self.config.max_file_size {
@@ -2982,181 +3104,15 @@ pub fn detect_skipped_hidden_dirs(
     ))
 }
 
-/// Where the walker's `exclude` handling leaves the files of one directory,
-/// as seen by [`detect_tracked_ambiguous_excludes`].
-enum AmbiguousExcludeVerdict {
-    /// Not excluded at directory level; file-level globs still apply.
-    Reachable,
-    /// Pruned at `dir` by the ambiguous default `pattern` alone.
-    Ambiguous { dir: String, pattern: String },
-    /// Hidden, or excluded by a glob that is not an ambiguous default: a
-    /// deliberate opt-out, or a case another warning reports.
-    Silent,
-}
-
-/// Detects git-tracked, indexable files that only an ambiguous default
-/// `exclude` glob keeps out of the index (#949). Returns a formatted warning
-/// string if any exist.
-///
-/// The [`AMBIGUOUS_DEFAULT_EXCLUDES`](crate::config::AMBIGUOUS_DEFAULT_EXCLUDES)
-/// (`**/build/**`, `**/out/**`, `bin/**`) are meant for generated output, but
-/// a tracked file under `build/` is often a real source package, and nothing else in `init` or `sync` output says it
-/// was left out. A file is reported only when every exclude glob that drops
-/// it is one of those defaults: any other matching glob, including an
-/// explicit `build/**` the user wrote, is a deliberate opt-out. Files under a
-/// hidden directory are left to [`detect_skipped_hidden_dirs`].
-///
-/// Mirrors the walker's exclude rule: a directory is pruned when
-/// [`is_excluded_dir`] matches it, and a file is dropped when
-/// [`is_excluded`] matches it.
+/// Compatibility entry point for hosts that report skipped tracked sources.
+/// The built-in artifact exclusions now admit tracked files, so they no longer
+/// trigger this warning.
 pub fn detect_tracked_ambiguous_excludes(
-    project_root: &Path,
-    config: &TokenSaveConfig,
-    supported_exts: &[&str],
+    _project_root: &Path,
+    _config: &TokenSaveConfig,
+    _supported_exts: &[&str],
 ) -> Option<String> {
-    let is_ambiguous = |pattern: &str| crate::config::AMBIGUOUS_DEFAULT_EXCLUDES.contains(&pattern);
-    // Without an ambiguous default in the config there is nothing to report,
-    // so skip the `git ls-files` subprocess.
-    if !config.exclude.iter().any(|pattern| is_ambiguous(pattern)) {
-        return None;
-    }
-    let tracked = list_git_tracked_files(project_root)?;
-
-    let match_opts = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: false,
-        require_literal_leading_dot: false,
-    };
-    let patterns: Vec<(&str, glob::Pattern)> = config
-        .exclude
-        .iter()
-        .filter_map(|raw| {
-            glob::Pattern::new(raw)
-                .ok()
-                .map(|pattern| (raw.as_str(), pattern))
-        })
-        .collect();
-
-    // Sibling files share the directory verdict, so evaluate the globs once
-    // per parent directory, as `detect_skipped_hidden_dirs` does.
-    let mut dir_cache: HashMap<String, AmbiguousExcludeVerdict> = HashMap::new();
-    // Pruned directory -> (ambiguous pattern that pruned it, file count).
-    let mut dir_counts: HashMap<String, (String, usize)> = HashMap::new();
-
-    for rel_path in tracked.iter().map(String::as_str) {
-        // Only files an extractor could index; a tracked `build/output.bin`
-        // is not worth a warning.
-        let ext = Path::new(rel_path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        if !supported_exts.contains(&ext) {
-            continue;
-        }
-        let dirs = rel_path.rsplit_once('/').map_or("", |(dirs, _file)| dirs);
-
-        let verdict = dir_cache.entry(dirs.to_string()).or_insert_with(|| {
-            let mut end = 0;
-            for comp in dirs.split('/').filter(|comp| !comp.is_empty()) {
-                end += comp.len() + usize::from(end > 0);
-                if comp.starts_with('.') {
-                    return AmbiguousExcludeVerdict::Silent;
-                }
-                let prefix = &dirs[..end];
-                let probe = format!("{prefix}/_");
-                let mut ambiguous = None;
-                for (raw, pattern) in &patterns {
-                    if pattern.matches_with(&probe, match_opts)
-                        || pattern.matches_with(prefix, match_opts)
-                    {
-                        if !is_ambiguous(raw) {
-                            return AmbiguousExcludeVerdict::Silent;
-                        }
-                        ambiguous.get_or_insert(*raw);
-                    }
-                }
-                // The walker prunes at the shallowest excluded directory and
-                // never sees the globs that would match deeper down.
-                if let Some(raw) = ambiguous {
-                    return AmbiguousExcludeVerdict::Ambiguous {
-                        dir: prefix.to_string(),
-                        pattern: raw.to_string(),
-                    };
-                }
-            }
-            AmbiguousExcludeVerdict::Reachable
-        });
-
-        let (dir, pattern) = match verdict {
-            AmbiguousExcludeVerdict::Silent => continue,
-            AmbiguousExcludeVerdict::Ambiguous { dir, pattern } => (dir.clone(), pattern.clone()),
-            AmbiguousExcludeVerdict::Reachable => {
-                // Only a file-level match can still drop the file.
-                let Some((raw, _)) = patterns.iter().find(|(raw, pattern)| {
-                    is_ambiguous(raw) && pattern.matches_with(rel_path, match_opts)
-                }) else {
-                    continue;
-                };
-                let dir = if dirs.is_empty() { rel_path } else { dirs };
-                (dir.to_string(), raw.to_string())
-            }
-        };
-        // Any deliberate file-level glob, such as `**/*.min.*`, wins over an
-        // ambiguous default.
-        if patterns
-            .iter()
-            .any(|(raw, pattern)| !is_ambiguous(raw) && pattern.matches_with(rel_path, match_opts))
-        {
-            continue;
-        }
-        // `git ls-files` lists index entries that may not exist on disk
-        // (sparse checkouts, staged deletions); the walker never saw those.
-        if !project_root.join(rel_path).is_file() {
-            continue;
-        }
-        dir_counts.entry(dir).or_insert((pattern, 0)).1 += 1;
-    }
-
-    if dir_counts.is_empty() {
-        return None;
-    }
-
-    let total: usize = dir_counts.values().map(|(_, count)| count).sum();
-    let mut dir_vec: Vec<(String, String, usize)> = dir_counts
-        .into_iter()
-        .map(|(dir, (pattern, count))| (dir, pattern, count))
-        .collect();
-    dir_vec.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-
-    let dir_summary = dir_vec
-        .iter()
-        .map(|(dir, _, count)| format!("{dir}: {count}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut top_patterns: Vec<&str> = Vec::new();
-    for (_, pattern, _) in &dir_vec {
-        if !top_patterns.contains(&pattern.as_str()) {
-            top_patterns.push(pattern);
-        }
-    }
-    let remove = top_patterns
-        .iter()
-        .map(|pattern| format!("\"{pattern}\""))
-        .collect::<Vec<_>>()
-        .join(" and ");
-
-    let top_dir = &dir_vec[0].0;
-    // The silencing glob must not itself be an ambiguous default, or it
-    // would not silence anything: `bin` -> `bin/**/*`, not `bin/**`.
-    let mut keep = format!("{top_dir}/**");
-    if is_ambiguous(&keep) {
-        keep.push_str("/*");
-    }
-    let file_word = if total == 1 { "file" } else { "files" };
-
-    Some(format!(
-        "\x1b[33mwarning:\x1b[0m excluded {total} tracked {file_word} by default build-output excludes ({dir_summary}) — if they are source, remove {remove} from exclude[] in .tokensave/config.json and run `tokensave sync` to index them (or add \"{keep}\" to exclude[] to keep them excluded and silence this warning)"
-    ))
+    None
 }
 
 impl TokenSave {
@@ -3193,7 +3149,7 @@ impl TokenSave {
             tracked
                 .into_iter()
                 .filter(|path| !indexed.contains(path.as_str()))
-                .filter(|path| !is_excluded(path, &self.config))
+                .filter(|path| crate::config::path_exclusion(path, &self.config, true).is_none())
                 .filter(|path| self.project_root.join(path).is_file())
                 .collect(),
         )

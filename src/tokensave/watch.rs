@@ -24,14 +24,15 @@ use ignore_scope::IgnoreScope;
 #[derive(Default)]
 pub struct WatchIgnore {
     listings: HashMap<PathBuf, HashSet<PathBuf>>,
+    tracked_listings: HashMap<PathBuf, HashSet<PathBuf>>,
     kqueue: Option<IgnoreScope>,
 }
 
 impl WatchIgnore {
     pub fn kqueue() -> Self {
         Self {
-            listings: HashMap::new(),
             kqueue: Some(IgnoreScope::default()),
+            ..Self::default()
         }
     }
 
@@ -43,7 +44,7 @@ impl WatchIgnore {
         if let Some(scope) = &mut self.kqueue {
             scope.allows(path, is_dir)
         } else {
-            passes_gitignore(path, &mut self.listings)
+            passes_gitignore(path, &mut self.listings, false)
         }
     }
 }
@@ -108,19 +109,29 @@ pub fn is_transient_file_name(name: &str) -> bool {
 /// from parent directories too, so the root's `.gitignore`, nested ones,
 /// `.git/info/exclude` and the global ignore file all apply exactly as they
 /// do to a full scan. `cache` keeps one listing per parent directory.
-fn passes_gitignore(abs: &Path, cache: &mut HashMap<PathBuf, HashSet<PathBuf>>) -> bool {
+fn passes_gitignore(
+    abs: &Path,
+    cache: &mut HashMap<PathBuf, HashSet<PathBuf>>,
+    in_repository: bool,
+) -> bool {
     let Some(parent) = abs.parent() else {
         return false;
     };
     let entries = cache.entry(parent.to_path_buf()).or_insert_with(|| {
-        ignore::WalkBuilder::new(parent)
+        let mut builder = ignore::WalkBuilder::new(parent);
+        builder
             .max_depth(Some(1))
             .follow_links(true)
             .hidden(false)
             .git_ignore(true)
             .git_global(true)
-            .git_exclude(true)
-            .add_custom_ignore_filename(".gitignore")
+            .git_exclude(true);
+        // The custom filename also reads rules above Git repository boundaries.
+        // Recovered paths belong to a Git index, so use Git's normal boundary.
+        if !in_repository {
+            builder.add_custom_ignore_filename(".gitignore");
+        }
+        builder
             .build()
             .filter_map(std::result::Result::ok)
             .filter(|entry| entry.depth() == 1)
@@ -193,12 +204,7 @@ impl TokenSave {
             if !prune.keeps(&abs, depth + 1, is_symlink) {
                 return false;
             }
-            if self.config.git_ignore {
-                if !gitignore_cache.allows(&abs, true) {
-                    return false;
-                }
-            } else if *part == "target" {
-                // The plain walk also skips `target/`.
+            if self.config.git_ignore && !gitignore_cache.allows(&abs, true) {
                 return false;
             }
         }
@@ -216,6 +222,28 @@ impl TokenSave {
         abs: &Path,
         gitignore_cache: &mut WatchIgnore,
     ) -> bool {
+        self.ignore_admits_file(rel, abs, |path, is_dir| {
+            gitignore_cache.allows(path, is_dir)
+        })
+    }
+
+    pub(super) fn gitignore_admits_tracked_file(
+        &self,
+        rel: &str,
+        abs: &Path,
+        gitignore_cache: &mut WatchIgnore,
+    ) -> bool {
+        self.ignore_admits_file(rel, abs, |path, _| {
+            passes_gitignore(path, &mut gitignore_cache.tracked_listings, true)
+        })
+    }
+
+    fn ignore_admits_file(
+        &self,
+        rel: &str,
+        abs: &Path,
+        mut allows: impl FnMut(&Path, bool) -> bool,
+    ) -> bool {
         if !self.config.git_ignore || crate::config::is_force_included(rel, &self.config) {
             return true;
         }
@@ -223,11 +251,11 @@ impl TokenSave {
         let mut dir = self.project_root.clone();
         for part in parts.iter().take(parts.len().saturating_sub(1)) {
             dir.push(part);
-            if !gitignore_cache.allows(&dir, true) {
+            if !allows(&dir, true) {
                 return false;
             }
         }
-        gitignore_cache.allows(abs, false)
+        allows(abs, false)
     }
 
     /// Whether the scan walk would index the existing file at `rel`.
@@ -242,6 +270,12 @@ impl TokenSave {
         supported_exts: &[&str],
         gitignore_cache: &mut WatchIgnore,
     ) -> bool {
+        let mut skipped = HashMap::new();
+        if self.is_tracked_artifact_in_scope(&ScanDirPrune::new(self), gitignore_cache, rel, abs) {
+            return self
+                .accept_file_with_scope(abs, supported_exts, &mut skipped, true)
+                .is_some();
+        }
         let force_included = crate::config::is_force_included(rel, &self.config);
         if force_included {
             // A force-included file skips ignore rules but not exclude globs.
@@ -276,7 +310,6 @@ impl TokenSave {
         if is_excluded(rel, &self.config) {
             return false;
         }
-        let mut skipped = HashMap::new();
         self.accept_file(abs, supported_exts, &mut skipped)
             .is_some()
     }
@@ -313,16 +346,16 @@ impl TokenSave {
         limit: usize,
         gitignore_cache: &mut WatchIgnore,
     ) -> Option<Vec<PathBuf>> {
-        if start != self.project_root {
+        let start_in_walk = if start == self.project_root {
+            true
+        } else {
             let rel = self.watch_relative(start)?;
-            if self.is_watch_internal(&rel)
-                || !self.watch_ancestors_in_scope(&rel, true, gitignore_cache)
-            {
+            if self.is_watch_internal(&rel) {
                 return Some(Vec::new());
             }
-        }
+            self.watch_ancestors_in_scope(&rel, true, gitignore_cache)
+        };
         let prune = ScanDirPrune::new(self);
-        let skip_target = !self.config.git_ignore;
         let git_ignore = self.config.git_ignore;
         let mut builder = ignore::WalkBuilder::new(start);
         builder
@@ -341,9 +374,6 @@ impl TokenSave {
             if !e.file_type().is_some_and(|ft| ft.is_dir()) {
                 return false;
             }
-            if skip_target && e.depth() > 0 && e.file_name() == "target" {
-                return false;
-            }
             // Depth is measured from the project root, so the hidden-
             // directory rule applies to `start` itself when it is not the
             // root.
@@ -354,7 +384,7 @@ impl TokenSave {
             prune.keeps(e.path(), depth, e.path_is_symlink())
         });
         let mut dirs = Vec::new();
-        for entry in builder.build() {
+        for entry in start_in_walk.then(|| builder.build()).into_iter().flatten() {
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 continue;
@@ -363,6 +393,25 @@ impl TokenSave {
                 return None;
             }
             dirs.push(entry.into_path());
+        }
+        let mut seen: HashSet<_> = dirs.iter().cloned().collect();
+        let extensions = self.watch_supported_extensions();
+        let extensions: Vec<_> = extensions.iter().map(String::as_str).collect();
+        for rel in self.scan_tracked_artifact_files(&extensions, &mut HashMap::new()) {
+            let file = self.project_root.join(rel);
+            for dir in file
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(start))
+            {
+                if !seen.insert(dir.to_path_buf()) {
+                    break;
+                }
+                if dirs.len() >= limit {
+                    return None;
+                }
+                dirs.push(dir.to_path_buf());
+            }
         }
         Some(dirs)
     }
