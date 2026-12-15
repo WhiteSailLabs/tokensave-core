@@ -538,6 +538,398 @@ async fn java_typed_calls_bind_to_the_lexical_local_class() {
     assert_local_receiver_callers(&ts, "forced sync").await;
 }
 
+const SHADOWED_MEMBER_SRC: &str = r#"package probe;
+class C {
+    static class Twin { void twin() {} }
+    Twin f = new Twin();
+    void m() {
+        class Twin { void twin() {} }
+        f.twin();
+    }
+}
+"#;
+
+const OTHER_METHOD_SRC: &str = r#"package probe;
+class E {
+    static class Twin { void twin() {} }
+    void m() {
+        Twin value = new Twin();
+        value.twin();
+    }
+    void n() { class Twin { void twin() {} } }
+}
+"#;
+
+const DECLARATION_ORDER_SRC: &str = r#"package probe;
+class Order {
+    static class Twin { void twin() {} }
+    void m() {
+        Twin a = new Twin();
+        a.twin();
+        class Twin { void twin() {} }
+        Twin b = new Twin();
+        b.twin();
+    }
+}
+"#;
+
+const SIBLING_BLOCK_SRC: &str = r#"package probe;
+class Other { void twin() {} }
+class Blocks {
+    void m() {
+        {
+            class Twin { void twin() {} }
+            Twin value = new Twin();
+            value.twin(); // local
+        }
+        {
+            Other value = new Other();
+            value.twin(); // top-level
+        }
+    }
+}
+"#;
+
+async fn assert_java_receiver_edges(
+    ts: &TokenSave,
+    path: &str,
+    source: &str,
+    caller: &str,
+    expected: &[(&str, &[&str])],
+    phase: &str,
+) {
+    let nodes = ts
+        .get_nodes_by_file(path)
+        .await
+        .expect("read fixture nodes");
+    let find = |name: &str| {
+        let full_name = format!("{path}::{name}");
+        nodes
+            .iter()
+            .find(|node| node.qualified_name == full_name)
+            .unwrap_or_else(|| panic!("{phase}: missing {full_name}"))
+    };
+    let caller = find(caller);
+    for (target, site) in expected {
+        let target = find(target);
+        let actual = ts.get_incoming_edges(&target.id).await.expect("read edges");
+        let mut actual: Vec<_> = actual
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls)
+            .map(|edge| (edge.source.as_str(), edge.line))
+            .collect();
+        let mut expected: Vec<_> = site
+            .iter()
+            .map(|site| {
+                let line = source
+                    .lines()
+                    .position(|line| line.trim() == *site)
+                    .expect("expected call site in fixture");
+                (caller.id.as_str(), Some(line as u32))
+            })
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "{phase}: callers of {}",
+            target.qualified_name
+        );
+    }
+}
+
+#[tokio::test]
+async fn java_member_calls_survive_local_type_shadowing() {
+    let cases = [
+        (
+            "src/probe/C.java",
+            SHADOWED_MEMBER_SRC,
+            "C::m",
+            &[
+                ("C::Twin::twin", &["f.twin();"][..]),
+                ("C::m::Twin::twin", &[][..]),
+            ],
+        ),
+        (
+            "src/probe/E.java",
+            OTHER_METHOD_SRC,
+            "E::m",
+            &[
+                ("E::Twin::twin", &["value.twin();"][..]),
+                ("E::n::Twin::twin", &[][..]),
+            ],
+        ),
+        (
+            "src/probe/Order.java",
+            DECLARATION_ORDER_SRC,
+            "Order::m",
+            &[
+                ("Order::Twin::twin", &["a.twin();"][..]),
+                ("Order::m::Twin::twin", &["b.twin();"][..]),
+            ],
+        ),
+        (
+            "src/probe/Blocks.java",
+            SIBLING_BLOCK_SRC,
+            "Blocks::m",
+            &[
+                ("Blocks::m::Twin::twin", &["value.twin(); // local"][..]),
+                ("Other::twin", &["value.twin(); // top-level"][..]),
+            ],
+        ),
+    ];
+    for (path, source, caller, expected) in cases {
+        let (dir, ts) = index_source(path, source).await;
+        assert_java_receiver_edges(&ts, path, source, caller, expected, "sync").await;
+        drop(ts);
+
+        let ts = TokenSave::open_rebuilding_failed_migration(dir.path())
+            .await
+            .expect("reopen fixture");
+        ts.index_all().await.expect("force a rebuild");
+        assert_java_receiver_edges(&ts, path, source, caller, expected, "forced sync").await;
+    }
+}
+
+const WORKER_RECEIVER_SRC: &str = r#"package probe;
+class N {
+    Object chained() {
+        class Worker { void go() {} static void helper() {} Worker self() { return this; } }
+        new Worker().go();
+        Worker.helper();
+        Worker w = new Worker();
+        w.self().go();
+        return w;
+    }
+}
+"#;
+
+const SHADOWED_TYPE_RECEIVER_SRC: &str = r#"package probe;
+class Shadow {
+    static class Twin { void twin() {} static void s() {} }
+
+    void m() {
+        new Twin().twin(); // member
+        Twin.s(); // member
+        class Twin {
+            void twin() {}
+            static void s() {}
+            Twin self() { return this; }
+        }
+        new Twin().twin(); // local
+        Twin.s(); // local
+        Twin w = new Twin();
+        w.self().twin();
+    }
+}
+"#;
+
+const QUALIFIED_THIS_RECEIVER_SRC: &str = r#"package probe;
+class Qualified {
+    Object nested() {
+        class Worker {
+            void go() {}
+
+            Runnable task() {
+                return new Runnable() {
+                    public void run() {
+                        Worker.this.go();
+                    }
+                };
+            }
+        }
+        return new Worker();
+    }
+}
+"#;
+
+#[tokio::test]
+async fn java_local_receivers_bind_construction_static_and_qualified_this() {
+    let cases = [
+        (
+            "src/probe/N.java",
+            WORKER_RECEIVER_SRC,
+            "N::chained",
+            &[
+                (
+                    "N::chained::Worker::go",
+                    &["new Worker().go();", "w.self().go();"][..],
+                ),
+                ("N::chained::Worker::helper", &["Worker.helper();"][..]),
+                ("N::chained::Worker::self", &["w.self().go();"][..]),
+            ][..],
+        ),
+        (
+            "src/probe/Shadow.java",
+            SHADOWED_TYPE_RECEIVER_SRC,
+            "Shadow::m",
+            &[
+                ("Shadow::Twin::twin", &["new Twin().twin(); // member"][..]),
+                ("Shadow::Twin::s", &["Twin.s(); // member"][..]),
+                (
+                    "Shadow::m::Twin::twin",
+                    &["new Twin().twin(); // local", "w.self().twin();"][..],
+                ),
+                ("Shadow::m::Twin::s", &["Twin.s(); // local"][..]),
+                ("Shadow::m::Twin::self", &["w.self().twin();"][..]),
+            ][..],
+        ),
+        (
+            "src/probe/Qualified.java",
+            QUALIFIED_THIS_RECEIVER_SRC,
+            "Qualified::nested::Worker::task::<anonymous>::run",
+            &[("Qualified::nested::Worker::go", &["Worker.this.go();"][..])][..],
+        ),
+    ];
+    for (path, source, caller, expected) in cases {
+        let (dir, ts) = index_source(path, source).await;
+        assert_java_receiver_edges(&ts, path, source, caller, expected, "sync").await;
+        drop(ts);
+
+        let ts = TokenSave::open_rebuilding_failed_migration(dir.path())
+            .await
+            .expect("reopen fixture");
+        ts.index_all().await.expect("force a rebuild");
+        assert_java_receiver_edges(&ts, path, source, caller, expected, "forced sync").await;
+    }
+}
+
+const BASE_RECEIVER_SRC: &str = r#"package probe;
+class Base {
+    void baseMethod() {}
+    static void sbase() {}
+    void withArgument(int value) {}
+}
+"#;
+
+const UNRELATED_BASE_RECEIVER_SRC: &str = r#"package other;
+class Base {
+    void baseMethod() {}
+    static void sbase() {}
+}
+"#;
+
+const INHERITED_RECEIVER_SRC: &str = r#"package probe;
+class F {
+    void viaNew() {
+        class Worker extends Base { void go() {} }
+        new Worker().baseMethod(); // inherited creation
+    }
+
+    void viaStatic() {
+        class Worker extends Base { void go() {} }
+        Worker.sbase();
+    }
+
+    void viaVar() {
+        class Worker extends Base { void go() {} }
+        Worker w = new Worker();
+        w.baseMethod();
+        w.withArgument(1);
+    }
+
+    void override() {
+        class Worker extends Base { @Override void baseMethod() {} }
+        new Worker().baseMethod(); // override
+    }
+
+    void noSuperclass() {
+        class Worker {}
+        new Worker().baseMethod(); // unresolved
+    }
+}
+
+class Other {
+    void baseMethod() {}
+    static void sbase() {}
+}
+"#;
+
+async fn assert_inherited_receiver_calls(ts: &TokenSave, phase: &str) {
+    let nodes = ts.get_all_nodes().await.expect("read fixture nodes");
+    let find = |name: &str| {
+        nodes
+            .iter()
+            .find(|node| node.qualified_name == name)
+            .unwrap_or_else(|| panic!("{phase}: missing {name}"))
+    };
+    let cases = [
+        (
+            "src/probe/Base.java::Base::baseMethod",
+            &[
+                ("viaNew", "new Worker().baseMethod(); // inherited creation"),
+                ("viaVar", "w.baseMethod();"),
+            ][..],
+        ),
+        (
+            "src/probe/Base.java::Base::sbase",
+            &[("viaStatic", "Worker.sbase();")][..],
+        ),
+        (
+            "src/probe/F.java::F::override::Worker::baseMethod",
+            &[("override", "new Worker().baseMethod(); // override")][..],
+        ),
+        ("src/probe/F.java::Other::baseMethod", &[][..]),
+        ("src/probe/F.java::Other::sbase", &[][..]),
+        ("src/other/Base.java::Base::baseMethod", &[][..]),
+        ("src/other/Base.java::Base::sbase", &[][..]),
+        (
+            "src/probe/Base.java::Base::withArgument",
+            &[("viaVar", "w.withArgument(1);")][..],
+        ),
+    ];
+    for (target, sites) in cases {
+        let target_node = find(target);
+        let edges = ts
+            .get_incoming_edges(&target_node.id)
+            .await
+            .expect("read edges");
+        let mut actual: Vec<_> = edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls)
+            .map(|edge| (edge.source.as_str(), edge.line))
+            .collect();
+        let mut expected: Vec<_> = sites
+            .iter()
+            .map(|(caller, site)| {
+                let caller = find(&format!("src/probe/F.java::F::{caller}"));
+                let line = INHERITED_RECEIVER_SRC
+                    .lines()
+                    .position(|line| line.trim() == *site)
+                    .expect("expected call site in fixture");
+                (caller.id.as_str(), Some(line as u32))
+            })
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "{phase}: callers of {target}");
+    }
+}
+
+#[tokio::test]
+async fn java_local_receivers_resolve_inherited_methods() {
+    let dir = TempDir::new().expect("create temp dir");
+    let package = dir.path().join("src").join("probe");
+    fs::create_dir_all(&package).expect("create source directory");
+    fs::write(package.join("Base.java"), BASE_RECEIVER_SRC).expect("write superclass");
+    fs::write(package.join("F.java"), INHERITED_RECEIVER_SRC).expect("write receiver cases");
+    let other_package = dir.path().join("src").join("other");
+    fs::create_dir(&other_package).expect("create second package");
+    fs::write(other_package.join("Base.java"), UNRELATED_BASE_RECEIVER_SRC)
+        .expect("write same-named type in another package");
+
+    let ts = TokenSave::init(dir.path()).await.expect("init tokensave");
+    ts.sync().await.expect("sync tokensave");
+    assert_inherited_receiver_calls(&ts, "sync").await;
+    drop(ts);
+
+    let ts = TokenSave::open_rebuilding_failed_migration(dir.path())
+        .await
+        .expect("reopen fixture");
+    ts.index_all().await.expect("force a rebuild");
+    assert_inherited_receiver_calls(&ts, "forced sync").await;
+}
+
 async fn assert_local_class_ids(ts: &TokenSave) -> Vec<String> {
     let nodes = ts
         .get_nodes_by_file(NESTED_RECEIVERS_PATH)

@@ -890,7 +890,7 @@ class User extends Base {
     ts.db()
         .conn()
         .execute(
-            "UPDATE metadata SET key = 'java_call_evidence_v3' WHERE key = 'java_call_evidence_v4'",
+            "UPDATE metadata SET value = '1' WHERE key = 'java_call_evidence_v3'",
             (),
         )
         .await
@@ -975,7 +975,7 @@ enum ApiKeys {
     ts.db()
         .conn()
         .execute(
-            "UPDATE metadata SET key = 'java_call_evidence_v3' WHERE key = 'java_call_evidence_v4'",
+            "UPDATE metadata SET value = '2' WHERE key = 'java_call_evidence_v3'",
             (),
         )
         .await
