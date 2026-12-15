@@ -137,6 +137,21 @@ own root, so hosts can initialize it or tell the user to.
   - Comparisons go through `worktree::same_path`, which resolves symlinks and,
     on Windows, ignores case and the `\\?\` prefix.
 
+## Indexing exclusions
+
+`TokenSaveConfig::exclude` and `TokenSave::add_skip_folders` set explicit
+exclusions. These rules apply to Git-tracked files as well. The `default_exclude`
+list contains built-in exclusions. Core prunes build output and dependency trees
+in its directory walk, then checks exact Git index entries under the built-in
+`build`, `target`, `vendor`, `out`, and top-level `bin` patterns. Tracked vendor
+source is eligible for indexing under the same rules as tracked build scripts
+and source packages. File size limits, explicit exclusions, hidden-path rules,
+and the repository’s ignore rules continue to apply.
+
+When Core reads a legacy config that starts with the generated list of defaults,
+it moves that prefix to `default_exclude`. Custom lists and any appended globs
+remain explicit, including a repeated built-in pattern.
+
 ## Native-search fallback
 
 `search_fallback` decides when an agent may use native `grep`/`rg` instead

@@ -91,6 +91,17 @@ async fn tracked_source_overrides_only_default_artifact_exclusions() {
     index.sync_if_stale(&[staged_later.into()]).await.unwrap();
     assert!(index.db().get_file(staged_later).await.unwrap().is_some());
     git(&root, &["rm", "--cached", "--", staged_later]);
+    index.sync_if_stale(&[staged_later.into()]).await.unwrap();
+    assert!(index.db().get_file(staged_later).await.unwrap().is_none());
+
+    git(&root, &["add", "--", staged_later]);
+    assert!(index
+        .sync()
+        .await
+        .unwrap()
+        .added_paths
+        .contains(&staged_later.to_owned()));
+    git(&root, &["rm", "--cached", "--", staged_later]);
     let result = index.sync().await.unwrap();
     assert!(result.removed_paths.contains(&staged_later.to_owned()));
 

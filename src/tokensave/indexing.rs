@@ -1505,11 +1505,22 @@ impl TokenSave {
         // mirroring the removal branch of the full sync (#108).
         let mut touched = TouchedSet::new();
         let mut existing: Vec<String> = Vec::with_capacity(file_paths.len());
+        let mut tracked_prune = None;
+        let mut gitignore_cache = super::WatchIgnore::default();
         for path in file_paths {
             let absolute = project_root.join(&path);
             // A file below a nested Git checkout is outside the scan (#865). Its
             // row is from an earlier index, so it takes the removal branch.
-            if absolute.exists() && !self.is_below_nested_checkout(&path) {
+            if absolute.exists()
+                && !self.is_below_nested_checkout(&path)
+                && (!self.uses_tracked_artifact_policy(&path)
+                    || self.is_tracked_artifact_in_scope(
+                        tracked_prune.get_or_insert_with(|| ScanDirPrune::new(self)),
+                        &mut gitignore_cache,
+                        &path,
+                        &absolute,
+                    ))
+            {
                 // A previously detected source can become unsupported. Targeted
                 // MCP refreshes must remove its old symbols as full sync does.
                 if self.config.language_detection.enabled
@@ -2619,7 +2630,7 @@ impl TokenSave {
             && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
             && crate::config::path_exclusion(rel, &self.config, true).is_none()
             && prune.reaches_tracked_file(rel)
-            && self.gitignore_admits_file(rel, path, ignore)
+            && self.gitignore_admits_tracked_file(rel, path, ignore)
     }
 
     pub(super) fn is_tracked_artifact_in_scope(
@@ -2629,22 +2640,29 @@ impl TokenSave {
         rel: &str,
         path: &Path,
     ) -> bool {
-        crate::config::matches_tracked_artifact(
-            rel,
-            &crate::config::tracked_artifact_patterns(&self.config),
-        ) && self.tracked_artifact_in_scope(prune, ignore, rel, path)
+        self.uses_tracked_artifact_policy(rel)
+            && self.tracked_artifact_in_scope(prune, ignore, rel, path)
+            && std::fs::metadata(path)
+                .is_ok_and(|metadata| metadata.len() <= self.config.max_file_size)
             && std::process::Command::new("git")
                 .arg("-C")
                 .arg(&self.project_root)
-                .args([
-                    "--literal-pathspecs",
-                    "ls-files",
-                    "--error-unmatch",
-                    "--",
-                    rel,
-                ])
+                .args(["--literal-pathspecs", "ls-files", "-z", "--", rel])
                 .output()
-                .is_ok_and(|output| output.status.success())
+                .is_ok_and(|output| {
+                    output.status.success()
+                        && output
+                            .stdout
+                            .split(|byte| *byte == 0)
+                            .any(|entry| entry == rel.as_bytes())
+                })
+    }
+
+    pub(super) fn uses_tracked_artifact_policy(&self, rel: &str) -> bool {
+        crate::config::matches_tracked_artifact(
+            rel,
+            &crate::config::tracked_artifact_patterns(&self.config),
+        )
     }
 
     /// Files matched by a `force_include` glob, found without consulting any

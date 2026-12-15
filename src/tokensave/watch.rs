@@ -24,14 +24,15 @@ use ignore_scope::IgnoreScope;
 #[derive(Default)]
 pub struct WatchIgnore {
     listings: HashMap<PathBuf, HashSet<PathBuf>>,
+    tracked_listings: HashMap<PathBuf, HashSet<PathBuf>>,
     kqueue: Option<IgnoreScope>,
 }
 
 impl WatchIgnore {
     pub fn kqueue() -> Self {
         Self {
-            listings: HashMap::new(),
             kqueue: Some(IgnoreScope::default()),
+            ..Self::default()
         }
     }
 
@@ -43,7 +44,7 @@ impl WatchIgnore {
         if let Some(scope) = &mut self.kqueue {
             scope.allows(path, is_dir)
         } else {
-            passes_gitignore(path, &mut self.listings)
+            passes_gitignore(path, &mut self.listings, false)
         }
     }
 }
@@ -108,19 +109,29 @@ pub fn is_transient_file_name(name: &str) -> bool {
 /// from parent directories too, so the root's `.gitignore`, nested ones,
 /// `.git/info/exclude` and the global ignore file all apply exactly as they
 /// do to a full scan. `cache` keeps one listing per parent directory.
-fn passes_gitignore(abs: &Path, cache: &mut HashMap<PathBuf, HashSet<PathBuf>>) -> bool {
+fn passes_gitignore(
+    abs: &Path,
+    cache: &mut HashMap<PathBuf, HashSet<PathBuf>>,
+    in_repository: bool,
+) -> bool {
     let Some(parent) = abs.parent() else {
         return false;
     };
     let entries = cache.entry(parent.to_path_buf()).or_insert_with(|| {
-        ignore::WalkBuilder::new(parent)
+        let mut builder = ignore::WalkBuilder::new(parent);
+        builder
             .max_depth(Some(1))
             .follow_links(true)
             .hidden(false)
             .git_ignore(true)
             .git_global(true)
-            .git_exclude(true)
-            .add_custom_ignore_filename(".gitignore")
+            .git_exclude(true);
+        // The custom filename also reads rules above Git repository boundaries.
+        // Recovered paths belong to a Git index, so use Git's normal boundary.
+        if !in_repository {
+            builder.add_custom_ignore_filename(".gitignore");
+        }
+        builder
             .build()
             .filter_map(std::result::Result::ok)
             .filter(|entry| entry.depth() == 1)
@@ -213,6 +224,28 @@ impl TokenSave {
         abs: &Path,
         gitignore_cache: &mut WatchIgnore,
     ) -> bool {
+        self.ignore_admits_file(rel, abs, |path, is_dir| {
+            gitignore_cache.allows(path, is_dir)
+        })
+    }
+
+    pub(super) fn gitignore_admits_tracked_file(
+        &self,
+        rel: &str,
+        abs: &Path,
+        gitignore_cache: &mut WatchIgnore,
+    ) -> bool {
+        self.ignore_admits_file(rel, abs, |path, _| {
+            passes_gitignore(path, &mut gitignore_cache.tracked_listings, true)
+        })
+    }
+
+    fn ignore_admits_file(
+        &self,
+        rel: &str,
+        abs: &Path,
+        mut allows: impl FnMut(&Path, bool) -> bool,
+    ) -> bool {
         if !self.config.git_ignore || crate::config::is_force_included(rel, &self.config) {
             return true;
         }
@@ -220,11 +253,11 @@ impl TokenSave {
         let mut dir = self.project_root.clone();
         for part in parts.iter().take(parts.len().saturating_sub(1)) {
             dir.push(part);
-            if !gitignore_cache.allows(&dir, true) {
+            if !allows(&dir, true) {
                 return false;
             }
         }
-        gitignore_cache.allows(abs, false)
+        allows(abs, false)
     }
 
     /// Whether the scan walk would index the existing file at `rel`.
