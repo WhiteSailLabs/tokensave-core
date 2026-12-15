@@ -890,7 +890,7 @@ class User extends Base {
     ts.db()
         .conn()
         .execute(
-            "UPDATE metadata SET key = 'java_call_evidence_v2' WHERE key = 'java_call_evidence_v3'",
+            "UPDATE metadata SET key = 'java_call_evidence_v3' WHERE key = 'java_call_evidence_v4'",
             (),
         )
         .await
@@ -898,6 +898,97 @@ class User extends Base {
     assert_eq!(caller_qualified_names(&ts, target).await.len(), 3);
     ts.sync().await.expect("upgrade through ordinary sync");
     assert_eq!(caller_qualified_names(&ts, target).await, expected);
+}
+
+#[tokio::test]
+async fn java_bare_zero_argument_calls_resolve_by_arity() {
+    let src = r#"package probe;
+enum ApiKeys {
+    SAMPLE;
+    int latestVersion() { return 1; }
+    int latestVersion(boolean unstable) { return 2; }
+    int latestVersion(String... options) { return 3; }
+    int allVersions() { return latestVersion(/* no options */); }
+    int unstableVersion() { return this.latestVersion(true); }
+    int available(String... options) { return 1; }
+    int available(int min, String... options) { return 2; }
+    int noOptions() { return available(); }
+    int expanded() { return this.available("one", "two"); }
+    int ambiguous(String... options) { return 1; }
+    int ambiguous(Integer... options) { return 2; }
+    int unresolved() { return ambiguous(); }
+}
+"#;
+    let (_dir, ts) = index_files(&[("src/probe/ApiKeys.java", src)]).await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let latest = |signature| find_overload(&nodes, "::ApiKeys::latestVersion", signature);
+    let fixed = latest("int latestVersion()");
+    let boolean = latest("int latestVersion(boolean unstable)");
+    let varargs = latest("int latestVersion(String... options)");
+    let all_versions = find_method(&nodes, "::ApiKeys::allVersions");
+    let unstable_version = find_method(&nodes, "::ApiKeys::unstableVersion");
+    assert_eq!(
+        caller_qualified_names(&ts, fixed).await,
+        vec![all_versions.qualified_name.clone()]
+    );
+    assert_eq!(
+        caller_qualified_names(&ts, boolean).await,
+        vec![unstable_version.qualified_name.clone()]
+    );
+    assert!(caller_qualified_names(&ts, varargs).await.is_empty());
+
+    let available = |signature| find_overload(&nodes, "::ApiKeys::available", signature);
+    assert_eq!(
+        caller_qualified_names(&ts, available("int available(String... options)")).await,
+        vec![
+            find_method(&nodes, "::ApiKeys::expanded")
+                .qualified_name
+                .clone(),
+            find_method(&nodes, "::ApiKeys::noOptions")
+                .qualified_name
+                .clone(),
+        ]
+    );
+    assert!(
+        caller_qualified_names(&ts, available("int available(int min, String... options)"))
+            .await
+            .is_empty()
+    );
+    for signature in [
+        "int ambiguous(String... options)",
+        "int ambiguous(Integer... options)",
+    ] {
+        let target = find_overload(&nodes, "::ApiKeys::ambiguous", signature);
+        assert!(caller_qualified_names(&ts, target).await.is_empty());
+    }
+
+    ts.db()
+        .insert_edges(&[Edge {
+            source: all_versions.id.clone(),
+            target: boolean.id.clone(),
+            kind: EdgeKind::Calls,
+            line: Some(all_versions.start_line),
+            resolved_by: Some(tokensave_core::types::ResolvedBy::ExactMatchScored),
+        }])
+        .await
+        .expect("insert legacy overload edge");
+    ts.db()
+        .conn()
+        .execute(
+            "UPDATE metadata SET key = 'java_call_evidence_v3' WHERE key = 'java_call_evidence_v4'",
+            (),
+        )
+        .await
+        .expect("restore the legacy marker");
+    ts.sync().await.expect("upgrade through ordinary sync");
+    assert_eq!(
+        caller_qualified_names(&ts, boolean).await,
+        vec![unstable_version.qualified_name.clone()]
+    );
+    assert_eq!(
+        caller_qualified_names(&ts, fixed).await,
+        vec![all_versions.qualified_name.clone()]
+    );
 }
 
 #[tokio::test]

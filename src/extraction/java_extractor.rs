@@ -2068,7 +2068,14 @@ impl JavaExtractor {
             });
         }
 
-        if object.is_some()
+        if (object.is_some()
+            || invocation
+                .child_by_field_name("arguments")
+                .is_some_and(|args| {
+                    let mut cursor = args.walk();
+                    let empty = args.named_children(&mut cursor).all(|arg| arg.is_extra());
+                    empty
+                }))
             && local.is_none()
             && !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"))
         {
