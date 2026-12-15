@@ -235,7 +235,20 @@ impl<'a> ReferenceResolver<'a> {
         let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
         let owner = self.java_call_owner(caller)?;
         let target = if let Some(call) = Invocation::decode(raw) {
-            self.java_invocation_target(owner, name, &call)?
+            if matches!(call.receiver, Receiver::Enclosing) && spelling(raw) == name {
+                let Some(scope) = self.java_bare_call_scope(owner, name) else {
+                    // Keep the existing lookup for bare calls without a declaration
+                    // in the enclosing types, such as statically imported methods.
+                    let mut bare = reference.clone();
+                    bare.reference_name = name.to_string();
+                    let mut resolved = self.try_exact_name_match(&bare)?;
+                    resolved.original = reference.clone();
+                    return Some(resolved);
+                };
+                self.java_method_target(scope, owner, name, Some(&call.arguments), false)?
+            } else {
+                self.java_invocation_target(owner, name, &call)?
+            }
         } else {
             // Older indexes contain unadorned receivers and a separate typed
             // sibling. Both can still use positive receiver evidence.
@@ -263,6 +276,20 @@ impl<'a> ReferenceResolver<'a> {
             confidence: 0.95,
             resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
         })
+    }
+
+    fn java_bare_call_scope(&self, mut owner: &'a Node, name: &str) -> Option<&'a Node> {
+        let named = self.name_cache.get(name)?;
+        for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
+            if named.iter().any(|node| {
+                matches!(node.kind, NodeKind::Method | NodeKind::AbstractMethod)
+                    && node.parent_id.as_deref() == Some(owner.id.as_str())
+            }) {
+                return Some(owner);
+            }
+            owner = self.java_enclosing_type(owner)?;
+        }
+        None
     }
 
     /// Resolve calls to a Kotlin or Scala receiver visible in the Java file.

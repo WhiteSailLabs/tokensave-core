@@ -2087,7 +2087,16 @@ impl JavaExtractor {
             });
         }
 
-        if encode {
+        if encode
+            || (object.is_none()
+                && invocation
+                    .child_by_field_name("arguments")
+                    .is_some_and(|args| {
+                        let mut cursor = args.walk();
+                        let empty = args.named_children(&mut cursor).all(|arg| arg.is_extra());
+                        empty
+                    }))
+        {
             name = Self::invocation_evidence(state, invocation, 0).encode(&name);
         }
         state.unresolved_refs.push(UnresolvedRef {
