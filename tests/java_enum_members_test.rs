@@ -218,3 +218,81 @@ async fn calls_from_an_enum_constant_body_resolve() {
         );
     }
 }
+
+#[tokio::test]
+async fn enum_constant_bodies_resolve_qualified_nested_static_factories() {
+    let dir = TempDir::new().expect("create temp dir");
+    for package in ["settings", "other"] {
+        let path = dir.path().join(format!("src/{package}/Config.java"));
+        fs::create_dir_all(path.parent().expect("parent")).expect("create package");
+        fs::write(
+            path,
+            format!(
+                r#"package {package};
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
+
+public class Config {{
+    public static class Validator {{
+        public static Validator with(BiConsumer<String, Object> check,
+                                     Supplier<String> description) {{
+            return new Validator();
+        }}
+    }}
+}}
+"#
+            ),
+        )
+        .expect("write factory");
+    }
+
+    let source = r#"package probe;
+import settings.Config;
+
+enum Mode {
+    PRIMARY {
+        @Override
+        Object validator() {
+            return Config.Validator.with((name, value) -> {}, () -> "primary");
+        }
+    },
+    SECONDARY {
+        @Override
+        Object validator() {
+            return other.Config.Validator.with((name, value) -> {}, () -> "secondary");
+        }
+    };
+
+    abstract Object validator();
+}
+"#;
+    let path = dir.path().join("src/probe/Mode.java");
+    fs::create_dir_all(path.parent().expect("parent")).expect("create package");
+    fs::write(&path, source).expect("write enum");
+    let ts = TokenSave::init(dir.path()).await.expect("init");
+    ts.sync().await.expect("sync");
+
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    for (package, variant, spelling) in [
+        ("settings", "PRIMARY", "return Config.Validator.with"),
+        ("other", "SECONDARY", "return other.Config.Validator.with"),
+    ] {
+        let target_name = format!("src/{package}/Config.java::Config::Validator::with");
+        let target = nodes
+            .iter()
+            .find(|node| node.qualified_name == target_name)
+            .expect("nested static factory");
+        let callers = ts.get_callers(&target.id, 1).await.expect("callers");
+        let [(caller, edge)] = callers.as_slice() else {
+            panic!("expected exactly one caller of {target_name}, got {callers:?}");
+        };
+        assert_eq!(
+            caller.qualified_name,
+            format!("src/probe/Mode.java::Mode::{variant}::validator")
+        );
+        // The factory invocation itself happens outside both lambda bodies.
+        let call_line = source.lines().position(|line| line.contains(spelling));
+        assert_eq!(edge.kind, EdgeKind::Calls);
+        assert_eq!(edge.line, call_line.map(|line| line as u32));
+    }
+}
