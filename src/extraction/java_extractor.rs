@@ -1873,7 +1873,7 @@ impl JavaExtractor {
         } else {
             ty
         };
-        if name_node.kind() != "type_identifier" {
+        if !matches!(name_node.kind(), "type_identifier" | "identifier") {
             return None;
         }
         let name = state.node_text(name_node);
@@ -1915,6 +1915,10 @@ impl JavaExtractor {
             return None;
         }
         let ty = Self::receiver_declared_type(state, object, &state.node_text(object))?;
+        // An identifier returned for an untyped binding is not a declared type.
+        if !matches!(ty.kind(), "type_identifier" | "generic_type") {
+            return None;
+        }
         let declared = Self::visible_local_class(state, ty)?;
         // A `var` initialized with an anonymous subclass can dispatch to its override.
         let exact = ty.parent().is_none_or(|parent| {
@@ -2049,12 +2053,27 @@ impl JavaExtractor {
         let mut name = Self::extract_method_invocation_name(state, invocation);
         let object = invocation.child_by_field_name("object");
         let local = object.and_then(|object| Self::local_receiver_class(state, object));
+        let mut encode = object.is_some()
+            && !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"));
         let target = if let Some((declaration, exact)) = local {
-            // The extractor owns this binding even when it cannot select an overload.
-            name.insert_str(0, JAVA_LOCAL_CALL_REF_PREFIX);
-            exact
+            let target = exact
                 .then(|| Self::local_receiver_target(state, declaration, invocation))
-                .flatten()
+                .flatten();
+            let declares_method = state
+                .local_receiver_methods
+                .get(&declaration.id())
+                .is_some_and(|scope| {
+                    invocation
+                        .child_by_field_name("name")
+                        .is_some_and(|method| scope.by_name.contains_key(&state.node_text(method)))
+                });
+            // Preserve extraction's direct bindings and overload uncertainty
+            // for declared methods. The hierarchy resolver handles inherited ones.
+            if !exact || declares_method {
+                name.insert_str(0, JAVA_LOCAL_CALL_REF_PREFIX);
+                encode = false;
+            }
+            target
         } else {
             Self::body_class_this_target(state, invocation)
         };
@@ -2068,10 +2087,7 @@ impl JavaExtractor {
             });
         }
 
-        if object.is_some()
-            && local.is_none()
-            && !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"))
-        {
+        if encode {
             name = Self::invocation_evidence(state, invocation, 0).encode(&name);
         }
         state.unresolved_refs.push(UnresolvedRef {
@@ -2112,6 +2128,40 @@ impl JavaExtractor {
         }
     }
 
+    fn local_receiver_evidence(
+        state: &ExtractionState,
+        declaration: TsNode<'_>,
+        static_only: bool,
+    ) -> Receiver {
+        let Some(name) = Self::extract_name(state, declaration) else {
+            return Receiver::Unknown;
+        };
+        let position = declaration.start_position();
+        Receiver::Local {
+            name,
+            line: position.row as u32,
+            column: position.column as u32,
+            static_only,
+        }
+    }
+
+    fn local_creation_receiver(state: &ExtractionState, creation: TsNode<'_>) -> Option<Receiver> {
+        if !state.has_local_classes || Self::has_child_of_kind(creation, "class_body") {
+            return None;
+        }
+        let mut cursor = creation.walk();
+        let first = creation
+            .children(&mut cursor)
+            .find(|child| !child.is_extra())?;
+        // A qualified creation such as instance.new Member() is a member
+        // lookup on that instance, even if a local class shares its name.
+        if first.kind() != "new" {
+            return None;
+        }
+        let declaration = Self::visible_local_class(state, creation.child_by_field_name("type")?)?;
+        Some(Self::local_receiver_evidence(state, declaration, false))
+    }
+
     fn call_receiver(state: &ExtractionState, object: TsNode<'_>, depth: usize) -> Receiver {
         if depth >= MAX_CHAIN_DEPTH {
             return Receiver::Unknown;
@@ -2147,7 +2197,17 @@ impl JavaExtractor {
                         Receiver::Outer(state.node_text(qualifier))
                     })
             }
+            "object_creation_expression" => Self::local_creation_receiver(state, object)
+                .or_else(|| Self::expression_type(state, object).map(Receiver::Value))
+                .unwrap_or(Receiver::Unknown),
             "identifier" | "field_access" => {
+                if let Some((declaration, exact)) = Self::local_receiver_class(state, object) {
+                    return if exact {
+                        Self::local_receiver_evidence(state, declaration, false)
+                    } else {
+                        Receiver::Unknown
+                    };
+                }
                 if let Some(ty) = Self::expression_type(state, object) {
                     return Receiver::Value(ty);
                 }
@@ -2179,6 +2239,19 @@ impl JavaExtractor {
                         .map_or(Receiver::Unknown, |value| {
                             Self::call_receiver(state, value, depth + 1)
                         }),
+                    None if state.has_local_classes && root == object => {
+                        if Self::binds_pattern_variable(state, object, &text) {
+                            return Receiver::Unknown;
+                        }
+                        if let Some(declaration) = Self::visible_local_class(state, object) {
+                            return Self::local_receiver_evidence(state, declaration, true);
+                        }
+                        if Self::is_type_shaped(state, object) {
+                            Receiver::Type(text)
+                        } else {
+                            Receiver::Field(text)
+                        }
+                    }
                     // Only a type-shaped name with no lexical variable binding
                     // is eligible for static lookup. The resolver still checks
                     // visibility.

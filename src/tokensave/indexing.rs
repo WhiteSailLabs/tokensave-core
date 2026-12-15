@@ -8,6 +8,8 @@ const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
+// Refresh existing Java rows so calls gain evidence for lexical local receivers.
+const JAVA_CALL_EVIDENCE_REVISION: &str = "2";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -1011,7 +1013,7 @@ impl TokenSave {
         // files it skipped.
         if self.registry.extractor_for_language("java").is_some() {
             self.db
-                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
+                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
                 .await?;
         }
 
@@ -1868,7 +1870,8 @@ impl TokenSave {
                 .db
                 .get_metadata(JAVA_CALL_EVIDENCE_METADATA)
                 .await?
-                .is_none();
+                .as_deref()
+                != Some(JAVA_CALL_EVIDENCE_REVISION);
         let legacy_java = |path: &str| {
             backfill_java
                 && crate::extraction::java_calls::is_java_path(path)
@@ -2348,7 +2351,7 @@ impl TokenSave {
         // which resolve through the evidence-free path.
         if backfill_java {
             self.db
-                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, "1")
+                .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
                 .await?;
         }
 

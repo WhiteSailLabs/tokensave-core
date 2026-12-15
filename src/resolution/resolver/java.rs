@@ -324,6 +324,8 @@ impl<'a> ReferenceResolver<'a> {
 
     fn java_enclosing_type(&self, node: &Node) -> Option<&'a Node> {
         // A local or anonymous class is parented by the method declaring it.
+        // A member of an enum constant's body is parented by the constant: the
+        // body is an anonymous subclass of the enum, which owns the call.
         let mut parent = node.parent_id.as_deref();
         for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
             let Some(candidate) = parent.and_then(|id| self.node_id_cache.get(id)) else {
@@ -332,10 +334,7 @@ impl<'a> ReferenceResolver<'a> {
             if self.java.types.contains_key(candidate.id.as_str()) {
                 return Some(candidate);
             }
-            if !matches!(
-                candidate.kind,
-                NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock
-            ) {
+            if !is_java_scope_member(&candidate.kind) {
                 break;
             }
             parent = candidate.parent_id.as_deref();
@@ -352,13 +351,12 @@ impl<'a> ReferenceResolver<'a> {
             ) {
                 return Some(found);
             }
-            // Climb past the method declaring a local or anonymous class.
-            if !named.iter().any(|candidate| {
-                matches!(
-                    candidate.kind,
-                    NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock
-                )
-            }) {
+            // Climb past the method declaring a local or anonymous class, or
+            // the enum constant whose body declares the caller.
+            if !named
+                .iter()
+                .any(|candidate| is_java_scope_member(&candidate.kind))
+            {
                 return None;
             }
             name = owner;
@@ -489,23 +487,21 @@ impl<'a> ReferenceResolver<'a> {
             .get(context.file_path.as_str())
             .into_iter()
             .flatten();
-        let local = |node: &&Node| {
-            let name = qualified_name_without_file_prefix(node);
-            if !name.contains("::") {
-                return false;
-            }
-            node.file_path == context.file_path
-                && name.rsplit_once("::").is_some_and(|(parent, _)| {
-                    let context_name = qualified_name_without_file_prefix(context);
-                    context_name == parent
+        let context_name = qualified_name_without_file_prefix(context);
+        if suffix.is_empty() {
+            let scoped = candidates.clone().filter_map(|node| {
+                let (parent, _) = qualified_name_without_file_prefix(node).rsplit_once("::")?;
+                (node.file_path == context.file_path
+                    && (context_name == parent
                         || context_name
                             .strip_prefix(parent)
-                            .is_some_and(|tail| tail.starts_with("::"))
-                })
-        };
-        if suffix.is_empty() {
-            if let Some(node) = unique(candidates.clone().filter(local)) {
-                return Some(node);
+                            .is_some_and(|tail| tail.starts_with("::"))))
+                .then_some((parent.len(), node))
+            });
+            // A local type shadows types in outer scopes. Two types in the
+            // same indexed scope can still denote separate lexical blocks.
+            if let Some(depth) = scoped.clone().map(|(depth, _)| depth).max() {
+                return unique(scoped.filter_map(|(rank, node)| (rank == depth).then_some(node)));
             }
         }
         if !suffix.is_empty() {
@@ -646,6 +642,24 @@ impl<'a> ReferenceResolver<'a> {
                 false,
             ),
             Receiver::Value(ty) => (self.java_type(owner, ty)?, false),
+            Receiver::Local {
+                name,
+                line,
+                column,
+                static_only,
+            } => {
+                let declaration =
+                    unique(self.name_cache.get(name.as_str())?.iter().copied().filter(
+                        |candidate| {
+                            candidate.kind == NodeKind::InnerClass
+                                && candidate.file_path == owner.file_path
+                                && candidate.start_line == *line
+                                && candidate.start_column == *column
+                                && self.java.types.contains_key(candidate.id.as_str())
+                        },
+                    ))?;
+                (declaration, *static_only)
+            }
             // An upper-case simple name can also be an inherited constant.
             Receiver::Type(ty) => match self.java_type(owner, ty) {
                 Some(start) => (start, true),
@@ -768,6 +782,16 @@ impl<'a> ReferenceResolver<'a> {
                 .map(|(_, node)| node),
         )
     }
+}
+
+/// A declaration between a member and the type that owns its calls: the
+/// method declaring a local or anonymous class, or an enum constant with a
+/// body.
+fn is_java_scope_member(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock | NodeKind::EnumVariant
+    )
 }
 
 fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {

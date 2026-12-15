@@ -59,6 +59,14 @@ pub(crate) enum Receiver {
     Super(Option<String>),
     Value(String),
     Type(String),
+    /// The lexically selected class in the caller's file. Two block-local
+    /// declarations can have the same qualified name, even on the same line.
+    Local {
+        name: String,
+        line: u32,
+        column: u32,
+        static_only: bool,
+    },
     Result(Box<Invocation>, String),
     /// A simple name with no lexical binding: a field the enclosing types
     /// inherit, resolved against their hierarchies.
