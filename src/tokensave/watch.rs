@@ -346,14 +346,14 @@ impl TokenSave {
         limit: usize,
         gitignore_cache: &mut WatchIgnore,
     ) -> Option<Vec<PathBuf>> {
-        let start_in_walk = if start != self.project_root {
+        let start_in_walk = if start == self.project_root {
+            true
+        } else {
             let rel = self.watch_relative(start)?;
             if self.is_watch_internal(&rel) {
                 return Some(Vec::new());
             }
             self.watch_ancestors_in_scope(&rel, true, gitignore_cache)
-        } else {
-            true
         };
         let prune = ScanDirPrune::new(self);
         let git_ignore = self.config.git_ignore;
