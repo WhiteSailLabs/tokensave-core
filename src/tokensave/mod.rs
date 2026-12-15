@@ -27,6 +27,7 @@ use crate::types::{
 };
 
 mod constants;
+mod diagnostics;
 mod extract;
 mod guard;
 mod indexing;
@@ -39,6 +40,7 @@ mod staleness;
 mod util;
 mod watch;
 
+pub use diagnostics::{TrackedFileSkip, TrackedFileSkipReason, TrackedFileSkipReport};
 pub use extract::normalize_rel_path;
 pub(crate) use extract::*;
 pub(crate) use guard::*;

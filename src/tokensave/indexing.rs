@@ -2929,21 +2929,36 @@ impl TokenSave {
         if !git_tracked && is_excluded(&rel_str, &self.config) {
             return None;
         }
+        if !self.has_indexable_format(path, &rel_str, supported_exts) {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let ext_lower = ext.to_ascii_lowercase();
+            if !ext_lower.is_empty() && !NON_SOURCE_EXTS.contains(&ext_lower.as_str()) {
+                *skipped_exts.entry(ext_lower).or_insert(0) += 1;
+            }
+            return None;
+        }
+        let metadata = std::fs::metadata(path).ok()?;
+        if metadata.len() > self.config.max_file_size {
+            return None;
+        }
+        Some(rel_str)
+    }
+
+    /// File formats accepted by discovery, including extension aliases,
+    /// manifest entries, basename artifacts, and bounded language detection.
+    pub(super) fn has_indexable_format(
+        &self,
+        path: &Path,
+        rel: &str,
+        supported_exts: &[&str],
+    ) -> bool {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !supported_exts.contains(&ext) {
-            // Extensionless / oddly-named files are still indexable when a
-            // manifest entry explicitly lists them (#194).
-            let manifest_match = self.manifest().is_some_and(|m| {
-                m.matches_local_file(&rel_str) || m.language_for(&rel_str).is_some()
-            });
-            // Dependency lockfiles are admitted by basename (#497 follow-up):
-            // `.terraform.lock.hcl` is tracked as an artifact even though no
-            // extractor or artifact extension owns `.hcl`, and it must not
-            // count toward the unsupported-extension summary.
-            let lockfile_match = crate::config::is_dependency_lockfile(path);
-            let detected = !manifest_match
-                && !lockfile_match
-                && self.config.language_detection.enabled
+        supported_exts.contains(&ext)
+            || self
+                .manifest()
+                .is_some_and(|m| m.matches_local_file(rel) || m.language_for(rel).is_some())
+            || crate::config::is_dependency_lockfile(path)
+            || (self.config.language_detection.enabled
                 && std::fs::metadata(path)
                     .is_ok_and(|m| m.is_file() && m.len() <= self.config.max_file_size)
                 && crate::language_detection::detect_file(
@@ -2951,22 +2966,7 @@ impl TokenSave {
                     path,
                     self.config.language_detection,
                 )
-                .is_some();
-            if !manifest_match && !lockfile_match && !detected {
-                if !ext.is_empty() {
-                    let ext_lower = ext.to_ascii_lowercase();
-                    if !NON_SOURCE_EXTS.contains(&ext_lower.as_str()) {
-                        *skipped_exts.entry(ext_lower).or_insert(0) += 1;
-                    }
-                }
-                return None;
-            }
-        }
-        let metadata = std::fs::metadata(path).ok()?;
-        if metadata.len() > self.config.max_file_size {
-            return None;
-        }
-        Some(rel_str)
+                .is_some())
     }
 }
 
