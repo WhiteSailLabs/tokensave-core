@@ -85,8 +85,7 @@ pub struct GraphTraverser<'a> {
 
 /// True for a node kind that an `instantiates` edge can connect: the same
 /// set the resolver accepts as a target for one. Every other kind, which is
-/// every function and method, keeps the single-kind query, so a graph with
-/// no hierarchy pays nothing for it.
+/// every function and method, follows invocation edges only.
 fn is_hierarchy_kind(kind: &NodeKind) -> bool {
     matches!(
         kind,
@@ -99,9 +98,13 @@ fn is_hierarchy_kind(kind: &NodeKind) -> bool {
 // `is_hierarchy_node`; no call site passes an ambiguous boolean literal.
 fn edge_kinds_for(hierarchy: bool) -> &'static [EdgeKind] {
     if hierarchy {
-        &[EdgeKind::Calls, EdgeKind::Instantiates]
+        &[
+            EdgeKind::Calls,
+            EdgeKind::DeferredCalls,
+            EdgeKind::Instantiates,
+        ]
     } else {
-        &[EdgeKind::Calls]
+        &[EdgeKind::Calls, EdgeKind::DeferredCalls]
     }
 }
 
@@ -1266,8 +1269,8 @@ fn is_container_kind(kind: &NodeKind) -> bool {
 mod hierarchy_edge_kinds {
     use super::*;
 
-    /// A function or method keeps the single-kind query, so a graph with no
-    /// `instantiates` edges pays nothing for the hierarchy rule.
+    /// Functions and methods follow invocation edges without querying
+    /// `instantiates` edges, which belong to hierarchy traversal.
     #[test]
     fn only_hierarchy_kinds_follow_instantiates() {
         assert!(is_hierarchy_kind(&NodeKind::Module));
@@ -1282,10 +1285,17 @@ mod hierarchy_edge_kinds {
         ] {
             assert!(!is_hierarchy_kind(&kind), "{kind:?}");
         }
-        assert_eq!(edge_kinds_for(false), &[EdgeKind::Calls]);
+        assert_eq!(
+            edge_kinds_for(false),
+            &[EdgeKind::Calls, EdgeKind::DeferredCalls]
+        );
         assert_eq!(
             edge_kinds_for(true),
-            &[EdgeKind::Calls, EdgeKind::Instantiates]
+            &[
+                EdgeKind::Calls,
+                EdgeKind::DeferredCalls,
+                EdgeKind::Instantiates
+            ]
         );
     }
 }
