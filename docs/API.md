@@ -60,6 +60,7 @@ async fn main() -> tokensave_core::errors::Result<()> {
 |---|---|
 | `tokensave::TokenSave::{init, init_with_cpu_usage, open, open_read_only}` | Create or open the engine for one project (runs the DB compatibility preflight and migrations). |
 | `TokenSave::{index_all, index_all_with_progress, sync}` | Full and incremental indexing. Writers serialize on a cross-process sync lock. |
+| `TokenSave::tracked_file_skip_report` | Read-only coverage diagnostics for existing Git-tracked files missing from the current checkout's index. |
 | `TokenSave::{search, get_node, get_callers, get_callees, get_impact_radius, get_stats, build_context, build_module_import_graph}` | Queries. All take `&self`; share one handle across concurrent requests. |
 | `tokensave::{try_acquire_sync_lock, acquire_branch_operation_lock, sync_in_progress}` | Coordination with other processes. |
 | `tokensave::{BranchRuntime, BranchLease}`, `branch`, `branch_meta`, `worktree` | Multi-branch indexes and git worktree detection. |
@@ -80,6 +81,11 @@ is a stable contract: `extraction::*` internals, `resolution::*`,
 `#[doc(hidden)]` `debug_log`.
 
 ## Checkout index lifecycle
+
+After indexing or syncing, hosts can request `tracked_file_skip_report(false)`
+for counts by reason. The same call works for status. Pass `true` for details
+such as the matching exclude pattern or the actual size and configured limit.
+The report uses the current checkout and scan policy and is available on demand.
 
 `TokenSave::ensure_initialized(root)` opens the index of a checkout (the
 main one or a linked worktree), creating it first when the checkout has none
