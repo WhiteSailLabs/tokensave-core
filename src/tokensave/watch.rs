@@ -204,10 +204,8 @@ impl TokenSave {
             if !prune.keeps(&abs, depth + 1, is_symlink) {
                 return false;
             }
-            if self.config.git_ignore {
-                if !gitignore_cache.allows(&abs, true) {
-                    return false;
-                }
+            if self.config.git_ignore && !gitignore_cache.allows(&abs, true) {
+                return false;
             }
         }
         true
