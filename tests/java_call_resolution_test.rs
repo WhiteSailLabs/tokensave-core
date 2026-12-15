@@ -992,6 +992,97 @@ enum ApiKeys {
 }
 
 #[tokio::test]
+async fn java_bare_overloads_use_static_argument_types_and_casts() {
+    let (_dir, ts) = index_files(&[
+        (
+            "src/probe/StringUtils.java",
+            r#"package probe;
+class StringUtils {
+    static boolean hasLength(CharSequence value) { return value.length() > 0; }
+    static boolean hasLength(String value) { return !value.isEmpty(); }
+    static CharSequence trimAllWhitespace(CharSequence str) {
+        return hasLength(str) ? str : "";
+    }
+    static String trimAllWhitespace(String str) {
+        return trimAllWhitespace((CharSequence) str).toString();
+    }
+    static boolean byString(String str) { return hasLength(str); }
+    static boolean byCast(String str) { return hasLength((CharSequence) str); }
+    static String source() { return ""; }
+    static boolean unknownArgument() { return hasLength(source()); }
+}
+"#,
+        ),
+        (
+            "src/probe/Client.java",
+            r#"package probe;
+class Client {
+    boolean bySequence(CharSequence str) { return StringUtils.hasLength(str); }
+    boolean byString(String str) { return StringUtils.hasLength(str); }
+    boolean byCast(String str) { return StringUtils.hasLength((CharSequence) str); }
+}
+"#,
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    let sequence = find_overload(
+        &nodes,
+        "::StringUtils::hasLength",
+        "static boolean hasLength(CharSequence value)",
+    );
+    let string = find_overload(
+        &nodes,
+        "::StringUtils::hasLength",
+        "static boolean hasLength(String value)",
+    );
+    let trim_sequence = find_overload(
+        &nodes,
+        "::StringUtils::trimAllWhitespace",
+        "static CharSequence trimAllWhitespace(CharSequence str)",
+    );
+    let trim_string = find_overload(
+        &nodes,
+        "::StringUtils::trimAllWhitespace",
+        "static String trimAllWhitespace(String str)",
+    );
+    let edges: HashSet<_> = ts
+        .get_call_edges(None)
+        .await
+        .expect("call edges")
+        .into_iter()
+        .collect();
+    let calls =
+        |source: &Node, target: &Node| edges.contains(&(source.id.clone(), target.id.clone()));
+    assert!(calls(trim_sequence, sequence));
+    assert!(!calls(trim_sequence, string));
+    assert!(calls(trim_string, trim_sequence));
+    assert!(!calls(trim_string, trim_string));
+    for (name, expected, forbidden) in [
+        ("::StringUtils::byString", string, sequence),
+        ("::StringUtils::byCast", sequence, string),
+        ("::Client::bySequence", sequence, string),
+        ("::Client::byString", string, sequence),
+        ("::Client::byCast", sequence, string),
+    ] {
+        let caller = find_method(&nodes, name);
+        assert!(
+            calls(caller, expected),
+            "{name} should call {:?}",
+            expected.signature
+        );
+        assert!(
+            !calls(caller, forbidden),
+            "{name} should not call {:?}",
+            forbidden.signature
+        );
+    }
+    let unknown = find_method(&nodes, "::StringUtils::unknownArgument");
+    assert!(!calls(unknown, sequence));
+    assert!(!calls(unknown, string));
+}
+
+#[tokio::test]
 async fn java_string_literal_distinguishes_project_string_from_java_lang() {
     let (_dir, ts) = index_files(&[
         (

@@ -2053,8 +2053,8 @@ impl JavaExtractor {
         let mut name = Self::extract_method_invocation_name(state, invocation);
         let object = invocation.child_by_field_name("object");
         let local = object.and_then(|object| Self::local_receiver_class(state, object));
-        let mut encode = object.is_some()
-            && !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"));
+        let mut encode =
+            !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"));
         let target = if let Some((declaration, exact)) = local {
             let target = exact
                 .then(|| Self::local_receiver_target(state, declaration, invocation))
@@ -2087,16 +2087,7 @@ impl JavaExtractor {
             });
         }
 
-        if encode
-            || (object.is_none()
-                && invocation
-                    .child_by_field_name("arguments")
-                    .is_some_and(|args| {
-                        let mut cursor = args.walk();
-                        let empty = args.named_children(&mut cursor).all(|arg| arg.is_extra());
-                        empty
-                    }))
-        {
+        if encode {
             name = Self::invocation_evidence(state, invocation, 0).encode(&name);
         }
         state.unresolved_refs.push(UnresolvedRef {
