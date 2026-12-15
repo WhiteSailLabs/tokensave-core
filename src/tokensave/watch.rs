@@ -197,9 +197,6 @@ impl TokenSave {
                 if !gitignore_cache.allows(&abs, true) {
                     return false;
                 }
-            } else if *part == "target" {
-                // The plain walk also skips `target/`.
-                return false;
             }
         }
         true
@@ -242,6 +239,12 @@ impl TokenSave {
         supported_exts: &[&str],
         gitignore_cache: &mut WatchIgnore,
     ) -> bool {
+        let mut skipped = HashMap::new();
+        if self.is_tracked_artifact_in_scope(&ScanDirPrune::new(self), gitignore_cache, rel, abs) {
+            return self
+                .accept_file_with_scope(abs, supported_exts, &mut skipped, true)
+                .is_some();
+        }
         let force_included = crate::config::is_force_included(rel, &self.config);
         if force_included {
             // A force-included file skips ignore rules but not exclude globs.
@@ -276,7 +279,6 @@ impl TokenSave {
         if is_excluded(rel, &self.config) {
             return false;
         }
-        let mut skipped = HashMap::new();
         self.accept_file(abs, supported_exts, &mut skipped)
             .is_some()
     }
@@ -313,16 +315,16 @@ impl TokenSave {
         limit: usize,
         gitignore_cache: &mut WatchIgnore,
     ) -> Option<Vec<PathBuf>> {
-        if start != self.project_root {
+        let start_in_walk = if start != self.project_root {
             let rel = self.watch_relative(start)?;
-            if self.is_watch_internal(&rel)
-                || !self.watch_ancestors_in_scope(&rel, true, gitignore_cache)
-            {
+            if self.is_watch_internal(&rel) {
                 return Some(Vec::new());
             }
-        }
+            self.watch_ancestors_in_scope(&rel, true, gitignore_cache)
+        } else {
+            true
+        };
         let prune = ScanDirPrune::new(self);
-        let skip_target = !self.config.git_ignore;
         let git_ignore = self.config.git_ignore;
         let mut builder = ignore::WalkBuilder::new(start);
         builder
@@ -341,9 +343,6 @@ impl TokenSave {
             if !e.file_type().is_some_and(|ft| ft.is_dir()) {
                 return false;
             }
-            if skip_target && e.depth() > 0 && e.file_name() == "target" {
-                return false;
-            }
             // Depth is measured from the project root, so the hidden-
             // directory rule applies to `start` itself when it is not the
             // root.
@@ -354,7 +353,7 @@ impl TokenSave {
             prune.keeps(e.path(), depth, e.path_is_symlink())
         });
         let mut dirs = Vec::new();
-        for entry in builder.build() {
+        for entry in start_in_walk.then(|| builder.build()).into_iter().flatten() {
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
                 continue;
@@ -363,6 +362,25 @@ impl TokenSave {
                 return None;
             }
             dirs.push(entry.into_path());
+        }
+        let mut seen: HashSet<_> = dirs.iter().cloned().collect();
+        let extensions = self.watch_supported_extensions();
+        let extensions: Vec<_> = extensions.iter().map(String::as_str).collect();
+        for rel in self.scan_tracked_artifact_files(&extensions, &mut HashMap::new()) {
+            let file = self.project_root.join(rel);
+            for dir in file
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(start))
+            {
+                if !seen.insert(dir.to_path_buf()) {
+                    break;
+                }
+                if dirs.len() >= limit {
+                    return None;
+                }
+                dirs.push(dir.to_path_buf());
+            }
         }
         Some(dirs)
     }

@@ -161,9 +161,10 @@ impl TokenSave {
         normalized: &str,
         abs_path: &std::path::Path,
     ) -> bool {
-        if crate::config::is_excluded(normalized, &self.config)
+        if (crate::config::is_excluded(normalized, &self.config)
             || !scan.reaches_file(normalized)
-            || !self.gitignore_admits_file(normalized, abs_path, gitignore_cache)
+            || !self.gitignore_admits_file(normalized, abs_path, gitignore_cache))
+            && !self.is_tracked_artifact_in_scope(scan, gitignore_cache, normalized, abs_path)
         {
             return false;
         }

@@ -16,7 +16,7 @@ pub const CONFIG_FILENAME: &str = "config.json";
 /// writing `tools` when it is unset. Version 1 wrote `"tools": "full"` into
 /// every config it saved, so [`load_config`] reads that value in a version 1
 /// file as the old default rather than as a choice.
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 
 /// Name of the hidden directory used to store `TokenSave` metadata.
 pub const TOKENSAVE_DIR: &str = ".tokensave";
@@ -109,6 +109,10 @@ pub struct TokenSaveConfig {
     pub root_dir: String,
     /// Glob patterns for files to exclude during indexing.
     pub exclude: Vec<String>,
+    /// Built-in exclusions. Git-tracked files can bypass the artifact directory
+    /// patterns in this list. Put any pattern that must always win in `exclude`.
+    #[serde(default)]
+    pub default_exclude: Vec<String>,
     /// Glob patterns for hidden (dot-prefixed) paths to include despite the
     /// default hidden-directory filter.  For example, `[".github/**"]` indexes
     /// files under `.github/` that would otherwise be skipped.
@@ -356,27 +360,11 @@ impl Default for TokenSaveConfig {
             memory_usage: crate::memory::MemoryUsage::default(),
             version: CONFIG_VERSION,
             root_dir: String::new(),
-            exclude: vec![
-                // Tool/output/state dirs are matched at any depth (`**/`), so a
-                // parent root_dir with nested projects still excludes each
-                // project's own build/state dirs (#173).
-                "**/target/**".to_string(),
-                "**/.git/**".to_string(),
-                "**/.tokensave/**".to_string(),
-                "**/node_modules/**".to_string(),
-                "**/vendor/**".to_string(),
-                "**/*.min.*".to_string(),
-                "**/build/**".to_string(),
-                "**/out/**".to_string(),
-                "**/.gradle/**".to_string(),
-                // Large language-toolchain trees that aren't project source and
-                // aren't covered by `.gitignore` outside a repo (#174).
-                "**/site-packages/**".to_string(),
-                "**/.venv/**".to_string(),
-                "**/venv/**".to_string(),
-                "**/__pycache__/**".to_string(),
-                "bin/**".to_string(),
-            ],
+            exclude: Vec::new(),
+            default_exclude: DEFAULT_EXCLUDES
+                .iter()
+                .map(|pattern| (*pattern).into())
+                .collect(),
             include: Vec::new(),
             force_include: Vec::new(),
             max_file_size: 1_048_576,
@@ -403,16 +391,34 @@ impl Default for TokenSaveConfig {
     }
 }
 
-/// Default `exclude` globs whose directory names usually hold generated
-/// output but are also common names for real source packages (#949).
-///
-/// A Python data pipeline imported as `build.extract`, or a `bin/` of tracked
-/// scripts, is source that these defaults drop. `init` and `sync` therefore
-/// report git-tracked, indexable files that only these globs exclude; see
-/// `detect_tracked_ambiguous_excludes`. The other defaults (`node_modules`,
-/// `.venv`, `site-packages`, …) are almost never tracked source, and tracked
-/// `vendor/` code is excluded on purpose, so they are not listed here.
-pub const AMBIGUOUS_DEFAULT_EXCLUDES: &[&str] = &["**/build/**", "**/out/**", "bin/**"];
+// Keep the version 2 serialized order for recognizing generated configs.
+const DEFAULT_EXCLUDES: &[&str] = &[
+    "**/target/**",
+    "**/.git/**",
+    "**/.tokensave/**",
+    "**/node_modules/**",
+    "**/vendor/**",
+    "**/*.min.*",
+    "**/build/**",
+    "**/out/**",
+    "**/.gradle/**",
+    "**/site-packages/**",
+    "**/.venv/**",
+    "**/venv/**",
+    "**/__pycache__/**",
+    "bin/**",
+];
+
+/// Built-in directory globs waived for files tracked by Git. This includes
+/// vendored source committed to the project. Untracked vendor trees and tool
+/// output stay excluded, and an explicit `exclude` always takes precedence.
+pub const AMBIGUOUS_DEFAULT_EXCLUDES: &[&str] = &[
+    "**/build/**",
+    "**/target/**",
+    "**/vendor/**",
+    "**/out/**",
+    "bin/**",
+];
 
 /// Returns channel-specific project state: `.tokensave` or `.tokensave/beta`
 /// under the project root, or the same layout under a configured base state
@@ -607,6 +613,20 @@ pub fn configured_cpu_usage(project_root: &Path) -> Result<Option<crate::cpu::Cp
 fn migrate_config(config: &mut TokenSaveConfig) {
     if config.version < 2 && config.tools == Some(Toolset::Full) {
         config.tools = None;
+    }
+    // Older versions saved the built-ins as a prefix of `exclude`. A custom
+    // list cannot establish provenance, so preserve it as explicit. Appended
+    // patterns, including duplicates of built-ins, also remain explicit.
+    if config.version < 3
+        && config.default_exclude.is_empty()
+        && config
+            .exclude
+            .iter()
+            .take(DEFAULT_EXCLUDES.len())
+            .map(String::as_str)
+            .eq(DEFAULT_EXCLUDES.iter().copied())
+    {
+        config.default_exclude = config.exclude.drain(..DEFAULT_EXCLUDES.len()).collect();
     }
     config.version = config.version.max(CONFIG_VERSION);
 }
@@ -1205,44 +1225,94 @@ pub fn force_include_base(pattern: &str) -> String {
 /// ensures that patterns like `**/node_modules` and `**/node_modules/**`
 /// both trigger directory pruning in `scan_files_walkdir`.
 pub fn is_excluded_dir(dir_path: &str, config: &TokenSaveConfig) -> bool {
-    let match_opts = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: false,
-        require_literal_leading_dot: false,
-    };
-
-    for pattern_str in &config.exclude {
-        if let Ok(pattern) = Pattern::new(pattern_str) {
-            // Try both the dummy-file probe (catches dir/**) and the bare
-            // directory path (catches **/dirname).
-            if pattern.matches_with(&format!("{dir_path}/_"), match_opts)
-                || pattern.matches_with(dir_path, match_opts)
-            {
-                return true;
-            }
-        }
-    }
-
-    false
+    directory_excluded(dir_path, config, false)
 }
 
 /// Returns `true` if the file matches any of the configured exclude patterns.
 pub fn is_excluded(file_path: &str, config: &TokenSaveConfig) -> bool {
-    let match_opts = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: false,
-        require_literal_leading_dot: false,
+    config
+        .exclude
+        .iter()
+        .chain(&config.default_exclude)
+        .any(|raw| {
+            Pattern::new(raw)
+                .is_ok_and(|pattern| pattern.matches_with(file_path, EXCLUDE_MATCH_OPTIONS))
+        })
+}
+
+const EXCLUDE_MATCH_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: false,
+    require_literal_leading_dot: false,
+};
+
+fn matches_excluded_dir(pattern: &Pattern, dir: &str) -> bool {
+    pattern.matches_with(dir, EXCLUDE_MATCH_OPTIONS)
+        || pattern.matches_with(&format!("{dir}/_"), EXCLUDE_MATCH_OPTIONS)
+}
+
+pub(crate) fn directory_excluded(dir: &str, config: &TokenSaveConfig, git_tracked: bool) -> bool {
+    config
+        .exclude
+        .iter()
+        .map(String::as_str)
+        .chain(default_excludes(config, git_tracked))
+        .any(|raw| Pattern::new(raw).is_ok_and(|pattern| matches_excluded_dir(&pattern, dir)))
+}
+
+fn default_excludes(config: &TokenSaveConfig, git_tracked: bool) -> impl Iterator<Item = &str> {
+    config
+        .default_exclude
+        .iter()
+        .map(String::as_str)
+        .filter(move |raw| !git_tracked || !AMBIGUOUS_DEFAULT_EXCLUDES.contains(raw))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PathExclusion<'a> {
+    Explicit(&'a str),
+    Default(&'a str),
+}
+
+/// File or ancestor exclusion, with explicit patterns taking precedence.
+pub(crate) fn path_exclusion<'a>(
+    path: &str,
+    config: &'a TokenSaveConfig,
+    git_tracked: bool,
+) -> Option<PathExclusion<'a>> {
+    let matches_path = |raw: &&str| {
+        Pattern::new(raw).is_ok_and(|pattern| {
+            pattern.matches_with(path, EXCLUDE_MATCH_OPTIONS)
+                || path
+                    .match_indices('/')
+                    .any(|(end, _)| matches_excluded_dir(&pattern, &path[..end]))
+        })
     };
+    config
+        .exclude
+        .iter()
+        .map(String::as_str)
+        .find(matches_path)
+        .map(PathExclusion::Explicit)
+        .or_else(|| {
+            default_excludes(config, git_tracked)
+                .find(matches_path)
+                .map(PathExclusion::Default)
+        })
+}
 
-    for pattern_str in &config.exclude {
-        if let Ok(pattern) = Pattern::new(pattern_str) {
-            if pattern.matches_with(file_path, match_opts) {
-                return true;
-            }
-        }
-    }
+pub(crate) fn tracked_artifact_patterns(config: &TokenSaveConfig) -> Vec<Pattern> {
+    AMBIGUOUS_DEFAULT_EXCLUDES
+        .iter()
+        .filter(|raw| config.default_exclude.iter().any(|entry| entry == **raw))
+        .filter_map(|raw| Pattern::new(raw).ok())
+        .collect()
+}
 
-    false
+pub(crate) fn matches_tracked_artifact(path: &str, patterns: &[Pattern]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| pattern.matches_with(path, EXCLUDE_MATCH_OPTIONS))
 }
 
 /// A single project-level query-ignore pattern.
@@ -1354,6 +1424,44 @@ pub fn load_query_ignore(project_root: &Path) -> QueryIgnore {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn legacy_builtin_excludes_are_migrated_without_overriding_explicit_globs() {
+        use super::{migrate_config, path_exclusion, PathExclusion, DEFAULT_EXCLUDES};
+
+        let mut config = super::TokenSaveConfig {
+            version: 2,
+            exclude: DEFAULT_EXCLUDES
+                .iter()
+                .map(|pattern| (*pattern).into())
+                .collect(),
+            default_exclude: Vec::new(),
+            ..Default::default()
+        };
+        config.exclude.push("**/vendor/**".into());
+        migrate_config(&mut config);
+        assert_eq!(config.exclude, ["**/vendor/**"]);
+        assert_eq!(path_exclusion("src/build/task.py", &config, true), None);
+        assert_eq!(
+            path_exclusion("src/build/task.py", &config, false),
+            Some(PathExclusion::Default("**/build/**"))
+        );
+        assert_eq!(
+            path_exclusion("src/vendor/task.py", &config, true),
+            Some(PathExclusion::Explicit("**/vendor/**"))
+        );
+
+        let mut custom = super::TokenSaveConfig {
+            version: 2,
+            exclude: vec!["**/build/**".into()],
+            default_exclude: Vec::new(),
+            ..Default::default()
+        };
+        migrate_config(&mut custom);
+        assert_eq!(
+            path_exclusion("src/build/task.py", &custom, true),
+            Some(PathExclusion::Explicit("**/build/**"))
+        );
+    }
     use super::{
         env_bool_override, get_config_path, get_tokensave_dir, is_excluded, is_excluded_dir,
         is_ignored_by_git, is_included, load_config, load_query_ignore, save_config, QueryIgnore,
