@@ -787,8 +787,8 @@ impl<'a> GraphTraverser<'a> {
 
     /// Builds a bidirectional call graph around a node.
     ///
-    /// Combines BFS over outgoing `Calls` edges (callees) and BFS over
-    /// incoming `Calls` edges (callers) up to the specified `depth`.
+    /// Combines outgoing and incoming traversal over immediate and deferred
+    /// calls, up to the specified `depth`.
     pub async fn get_call_graph(&self, node_id: &str, depth: usize) -> Result<Subgraph> {
         debug_assert!(
             !node_id.is_empty(),
@@ -798,7 +798,7 @@ impl<'a> GraphTraverser<'a> {
         // Outgoing (callees)
         let outgoing_opts = TraversalOptions {
             max_depth: depth as u32,
-            edge_kinds: Some(vec![EdgeKind::Calls]),
+            edge_kinds: Some(edge_kinds_for(false).to_vec()),
             node_kinds: None,
             direction: TraversalDirection::Outgoing,
             limit: u32::MAX,
@@ -809,7 +809,7 @@ impl<'a> GraphTraverser<'a> {
         // Incoming (callers)
         let incoming_opts = TraversalOptions {
             max_depth: depth as u32,
-            edge_kinds: Some(vec![EdgeKind::Calls]),
+            edge_kinds: Some(edge_kinds_for(false).to_vec()),
             node_kinds: None,
             direction: TraversalDirection::Incoming,
             limit: u32::MAX,
@@ -1247,7 +1247,8 @@ impl<'a> GraphTraverser<'a> {
 fn edge_kind_priority(kind: EdgeKind) -> u8 {
     match kind {
         EdgeKind::Calls => 0,
-        _ => 1,
+        EdgeKind::DeferredCalls => 1,
+        _ => 2,
     }
 }
 

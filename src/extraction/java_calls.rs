@@ -8,6 +8,7 @@ use tree_sitter::{Node, Parser};
 use crate::types::NodeKind;
 
 const PREFIX: &str = "<java-call:";
+const METHOD_REFERENCE_PREFIX: &str = "<java-method-ref:";
 
 thread_local! {
     static PARSER: RefCell<Option<Parser>> = RefCell::new({
@@ -100,10 +101,53 @@ impl Invocation {
     }
 }
 
+/// Method reference evidence has its own marker so a failed lookup cannot
+/// fall through to ordinary `Uses` name matching.
+pub(crate) fn encode_method_reference(receiver: &Receiver, spelling: &str) -> String {
+    let evidence = serde_json::to_string(receiver).unwrap_or_default();
+    let encoded = format!("{METHOD_REFERENCE_PREFIX}{evidence}>::{spelling}");
+    if encoded.len() <= MAX_ENCODED_REFERENCE {
+        encoded
+    } else {
+        format!("{METHOD_REFERENCE_PREFIX}>::{spelling}")
+    }
+}
+
+pub(crate) fn decode_method_reference(reference: &str) -> Option<Receiver> {
+    let (evidence, _) = reference
+        .strip_prefix(METHOD_REFERENCE_PREFIX)?
+        .split_once(">::")?;
+    serde_json::from_str(evidence).ok()
+}
+
+pub(crate) fn is_method_reference(reference: &str) -> bool {
+    reference.starts_with(METHOD_REFERENCE_PREFIX)
+}
+
+/// Constructor references are indexed by the class or constructor name.
+pub(crate) fn constructor_reference_leaf(reference: &str) -> Option<&str> {
+    if !is_method_reference(reference) {
+        return None;
+    }
+    let owner = spelling(reference).strip_suffix("::new")?;
+    let mut depth = 0usize;
+    let mut leaf_start = 0;
+    for (index, ch) in owner.bytes().enumerate() {
+        match ch {
+            b'<' => depth += 1,
+            b'>' => depth = depth.saturating_sub(1),
+            b'.' if depth == 0 => leaf_start = index + 1,
+            _ => {}
+        }
+    }
+    owner[leaf_start..].split('<').next().map(str::trim)
+}
+
 /// The reference as written in the source, without its call evidence.
 pub(crate) fn spelling(reference: &str) -> &str {
     reference
         .strip_prefix(PREFIX)
+        .or_else(|| reference.strip_prefix(METHOD_REFERENCE_PREFIX))
         .and_then(|encoded| encoded.split_once(">::"))
         .map_or(reference, |(_, spelling)| spelling)
 }
@@ -208,6 +252,7 @@ const SURFACE_KINDS: &[NodeKind] = &[
     NodeKind::Enum,
     NodeKind::Method,
     NodeKind::AbstractMethod,
+    NodeKind::Constructor,
     NodeKind::Field,
 ];
 
@@ -285,7 +330,29 @@ fn field_header(declaration: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{field_header, spelling, Invocation, Receiver, MAX_ENCODED_REFERENCE};
+    use super::{
+        constructor_reference_leaf, encode_method_reference, field_header, spelling, Invocation,
+        Receiver, MAX_ENCODED_REFERENCE,
+    };
+
+    #[test]
+    fn constructor_reference_leaf_skips_generic_arguments() {
+        for (owner, leaf) in [
+            ("Outer<String>.Inner", "Inner"),
+            ("Outer<Map<String, List<X>>>.Inner<T>", "Inner"),
+            ("Outer<foo.Bar<Baz>>.Inner", "Inner"),
+            ("Outer.Inner", "Inner"),
+            ("ArrayList<String>", "ArrayList"),
+            ("java.util.ArrayList", "ArrayList"),
+        ] {
+            let reference = encode_method_reference(&Receiver::Unknown, &format!("{owner}::new"));
+            assert_eq!(
+                constructor_reference_leaf(&reference),
+                Some(leaf),
+                "{owner}"
+            );
+        }
+    }
 
     #[test]
     fn oversized_evidence_keeps_the_bare_spelling() {
