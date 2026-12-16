@@ -469,3 +469,126 @@ async fn java_deferred_kind_round_trips_through_serde_and_the_index() {
     ts.index_all().await.expect("force rebuild");
     assert_persisted(incoming(&ts, target).await);
 }
+
+/// Index `files` and list the calls and uses that reach `targets`, as
+/// sorted (source name, edge kind, target qualified name) triples.
+async fn obscuring_edges(
+    files: &[(&str, &str)],
+    targets: &[&str],
+) -> Vec<(String, &'static str, String)> {
+    let dir = TempDir::new().expect("create fixture directory");
+    for (path, source) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("fixture parent")).expect("create package");
+        fs::write(path, source).expect("write fixture");
+    }
+    let ts = TokenSave::init(dir.path()).await.expect("init project");
+    ts.sync().await.expect("sync project");
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+
+    let mut edges = Vec::new();
+    for target in targets {
+        let target = find(&nodes, target);
+        for edge in incoming(&ts, target).await {
+            if matches!(edge.kind, EdgeKind::Calls | EdgeKind::Uses) {
+                let source = nodes
+                    .iter()
+                    .find(|node| node.id == edge.source)
+                    .expect("edge source");
+                edges.push((
+                    source.name.clone(),
+                    edge.kind.as_str(),
+                    target.qualified_name.clone(),
+                ));
+            }
+        }
+    }
+    edges.sort();
+    edges
+}
+
+#[tokio::test]
+async fn java_field_obscures_a_type_with_the_same_name() {
+    let edges = obscuring_edges(
+        &[(
+            "Example.java",
+            r#"import java.util.function.Supplier;
+class Parent { static final Work Slot = new Work(); }
+class Child extends Parent {
+    void viaCall() { Slot.runNow(); }
+    Runnable viaReference() { return Slot::runNow; }
+    Supplier<Slot> viaConstructor() { return Slot::new; }
+    void viaStaticTarget() { Slot.runStatic(); }
+    void viaDotted() { Slot.Inner.runNested(); }
+}
+class OuterBase { Work Slot; }
+class Outer extends OuterBase {
+    class Nested { void viaEnclosing() { Slot.runNow(); } }
+}
+class BrokenBase { Gone Slot; }
+class Broken extends BrokenBase {
+    void viaUnresolvedType() { Slot.runNow(); }
+}
+class Slot {
+    static void runNow() {}
+    static void runStatic() {}
+    static class Inner { static void runNested() {} }
+}
+class Work { void runNow() {} static void runStatic() {} Part Inner = new Part(); }
+class Part { void runNested() {} }
+"#,
+        )],
+        &[
+            "::Work::runNow",
+            "::Work::runStatic",
+            "::Part::runNested",
+            "::Slot::runNow",
+            "::Slot::runStatic",
+            "::Slot::Inner::runNested",
+            "Example.java::Slot",
+        ],
+    )
+    .await;
+    let edge = |source: &str, kind, target: &str| {
+        (source.to_string(), kind, format!("Example.java::{target}"))
+    };
+    assert_eq!(
+        edges,
+        [
+            edge("viaCall", "calls", "Work::runNow"),
+            edge("viaConstructor", "uses", "Slot"),
+            edge("viaDotted", "calls", "Part::runNested"),
+            edge("viaEnclosing", "calls", "Work::runNow"),
+            edge("viaReference", "uses", "Work::runNow"),
+            edge("viaStaticTarget", "calls", "Work::runStatic"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn java_static_imported_field_obscures_a_type_with_the_same_name() {
+    let edges = obscuring_edges(
+        &[
+            (
+                "p/Holder.java",
+                "package p;\npublic class Holder { public static final Tool Slot = new Tool(); }\n",
+            ),
+            ("p/Tool.java", "package p;\npublic class Tool { public void runNow() {} }\n"),
+            (
+                "q/User.java",
+                "package q;\nimport static p.Holder.Slot;\nclass User { void viaStaticImport() { Slot.runNow(); } }\n",
+            ),
+            ("q/Slot.java", "package q;\nclass Slot { static void runNow() {} }\n"),
+        ],
+        &["::Tool::runNow", "Slot.java::Slot::runNow"],
+    )
+    .await;
+    assert_eq!(
+        edges,
+        [(
+            "viaStaticImport".to_string(),
+            "calls",
+            "p/Tool.java::Tool::runNow".to_string()
+        )]
+    );
+}
