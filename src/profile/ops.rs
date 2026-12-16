@@ -221,8 +221,11 @@ op_enum! {
 
 op_enum! {
     /// Steps of reference resolution (#77), nested inside
-    /// [`IndexPhase::Resolve`] or [`SyncPhase::Resolve`], so each step's
-    /// exclusive time is attributed apart from the enclosing phase.
+    /// [`IndexPhase::Resolve`] or [`SyncPhase::Resolve`]. Inside a
+    /// [`crate::profile::invocation`] each step's exclusive time is
+    /// attributed apart from the enclosing phase; outside one (index and
+    /// sync runs are not wrapped today) every span's exclusive time equals
+    /// its inclusive time.
     ///
     /// The three `pass_*` spans cover one whole resolution pass and tell the
     /// run kinds apart: rows returned are the references the pass attempted,
