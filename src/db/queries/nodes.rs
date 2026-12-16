@@ -700,6 +700,20 @@ impl Database {
         files: &[String],
         calls: &[AmbiguousCall],
     ) -> Result<()> {
+        crate::profile::measure_write(
+            crate::profile::DbOp::ReplaceAmbiguousCalls,
+            calls.len(),
+            self.replace_ambiguous_calls_unprofiled(files, calls),
+        )
+        .await
+    }
+
+    /// Unprofiled body of [`Self::replace_ambiguous_calls`].
+    async fn replace_ambiguous_calls_unprofiled(
+        &self,
+        files: &[String],
+        calls: &[AmbiguousCall],
+    ) -> Result<()> {
         if files.is_empty() && calls.is_empty() {
             return Ok(());
         }
@@ -733,6 +747,20 @@ impl Database {
     /// own identity. Every re-attempted reference has its record cleared,
     /// whether or not it produced a new one, and only those.
     pub async fn replace_ambiguous_calls_for_refs(
+        &self,
+        refs: &[AmbiguityRefKey],
+        calls: &[AmbiguousCall],
+    ) -> Result<()> {
+        crate::profile::measure_write(
+            crate::profile::DbOp::ReplaceAmbiguousCalls,
+            calls.len(),
+            self.replace_ambiguous_calls_for_refs_unprofiled(refs, calls),
+        )
+        .await
+    }
+
+    /// Unprofiled body of [`Self::replace_ambiguous_calls_for_refs`].
+    async fn replace_ambiguous_calls_for_refs_unprofiled(
         &self,
         refs: &[AmbiguityRefKey],
         calls: &[AmbiguousCall],
