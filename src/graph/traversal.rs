@@ -404,7 +404,7 @@ impl<'a> GraphTraverser<'a> {
 
     /// Gets all nodes that call the given node, up to `max_depth` levels.
     ///
-    /// Follows incoming `Calls` edges to find callers transitively.
+    /// Follows incoming `Calls` and `DeferredCalls` edges to find callers transitively.
     pub async fn get_callers(&self, node_id: &str, max_depth: usize) -> Result<Vec<(Node, Edge)>> {
         Ok(self
             .get_callers_with_depth(node_id, max_depth)
@@ -619,7 +619,7 @@ impl<'a> GraphTraverser<'a> {
 
     /// Gets all nodes that the given node calls, up to `max_depth` levels.
     ///
-    /// Follows outgoing `Calls` edges to find callees transitively.
+    /// Follows outgoing `Calls` and `DeferredCalls` edges to find callees transitively.
     pub async fn get_callees(&self, node_id: &str, max_depth: usize) -> Result<Vec<(Node, Edge)>> {
         profile::measure(
             McpPhase::GraphTraversal,

@@ -207,6 +207,8 @@ impl JavaExtractor {
             "constructor_declaration" => Self::visit_constructor(state, node),
             "field_declaration" => Self::visit_field(state, node),
             "static_initializer" => Self::visit_initializer(state, node, "<static_init>"),
+            // A block without a lambda or method reference keeps the generic walk,
+            // so classes declared in it stay under the enclosing type, not an `InitBlock`.
             "block"
                 if node.parent().is_some_and(Self::is_type_body)
                     && !Self::is_anonymous_member(node)
