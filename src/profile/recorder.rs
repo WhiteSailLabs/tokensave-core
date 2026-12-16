@@ -398,9 +398,14 @@ mod tests {
         assert_eq!(a["y"].count, 1);
     }
 
+    /// About 11 KiB per series (shards plus one histogram), allocated only
+    /// once profiling is enabled. The cap was 1 MiB until the `resolve.*`
+    /// steps (#77) took the registry from 86 to 100 series (about 1.07 MiB);
+    /// it leaves room for roughly 15 more series. Raise it deliberately, not
+    /// to make a new series fit.
     #[test]
     fn resident_size_is_fixed_and_small() {
         let bytes = Recorder::new().resident_bytes();
-        assert!(bytes < 1024 * 1024, "{bytes} bytes");
+        assert!(bytes < 1280 * 1024, "{bytes} bytes");
     }
 }

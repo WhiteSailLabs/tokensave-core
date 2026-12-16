@@ -2077,9 +2077,20 @@ impl Database {
     /// clear of SQLite's parameter limit. All statements of a call run in one
     /// write transaction, so a failure leaves every edge in place.
     pub async fn delete_resolved_edges_for_refs(&self, refs: &[UnresolvedRef]) -> Result<()> {
+        self.delete_resolved_edges_for_refs_counted(refs)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::delete_resolved_edges_for_refs`], returning the number of
+    /// edges deleted, for the resolution profile (#77).
+    pub(crate) async fn delete_resolved_edges_for_refs_counted(
+        &self,
+        refs: &[UnresolvedRef],
+    ) -> Result<u64> {
         let keys = invalidation_keys(refs);
         if keys.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
@@ -2091,6 +2102,7 @@ impl Database {
                 operation: "delete_resolved_edges_for_refs".to_string(),
             })?;
         let result = async {
+            let mut deleted = 0u64;
             for chunk in keys.chunks(INVALIDATION_KEYS_PER_STATEMENT) {
                 let json = serde_json::Value::Array(
                     chunk
@@ -2101,22 +2113,27 @@ impl Database {
                         .collect(),
                 )
                 .to_string();
-                self.profiled_execute(
-                    DbOp::DeleteResolvedEdgesForRefs,
-                    DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
-                    params![json],
-                )
-                .await?;
+                let changed = self
+                    .profiled_execute(
+                        DbOp::DeleteResolvedEdgesForRefs,
+                        DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
+                        params![json],
+                    )
+                    .await?;
+                deleted = deleted.saturating_add(changed);
             }
-            Ok::<(), libsql::Error>(())
+            Ok::<u64, libsql::Error>(deleted)
         }
         .await;
         match result {
-            Ok(()) => self
+            Ok(deleted) => self
                 .conn()
                 .execute("COMMIT", ())
                 .await
-                .map(|_| tx_span.finish())
+                .map(|_| {
+                    tx_span.finish();
+                    deleted
+                })
                 .map_err(|e| TokenSaveError::Database {
                     message: format!("failed to commit resolved edge invalidation: {e}"),
                     operation: "delete_resolved_edges_for_refs".to_string(),
@@ -2135,11 +2152,24 @@ impl Database {
     /// given as (caller id, line, callee bare name), so a re-resolution of
     /// every reference at those sites can write them afresh (#597).
     pub async fn delete_call_edges_at_sites(&self, sites: &[(String, u32, String)]) -> Result<()> {
+        self.delete_call_edges_at_sites_counted(sites)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::delete_call_edges_at_sites`], returning the number of edges
+    /// deleted, for the resolution profile (#77).
+    pub(crate) async fn delete_call_edges_at_sites_counted(
+        &self,
+        sites: &[(String, u32, String)],
+    ) -> Result<u64> {
         if sites.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut deleted = 0u64;
         for (source, line, name) in sites {
-            self.conn()
+            let changed = self
+                .conn()
                 .execute(
                     "DELETE FROM edges
                      WHERE kind = 'calls' AND source = ?1 AND line = ?2
@@ -2152,8 +2182,9 @@ impl Database {
                     message: format!("failed to delete call edges at a site: {e}"),
                     operation: "delete_call_edges_at_sites".to_string(),
                 })?;
+            deleted = deleted.saturating_add(changed);
         }
-        Ok(())
+        Ok(deleted)
     }
 }
 

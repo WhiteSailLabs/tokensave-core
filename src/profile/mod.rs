@@ -47,7 +47,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub use context::{InvocationSummary, Span};
-pub use ops::{Category, DbOp, IndexPhase, McpPhase, Op, RunBucket, SyncPhase};
+pub use ops::{Category, DbOp, IndexPhase, McpPhase, Op, ResolvePhase, RunBucket, SyncPhase};
 pub use recorder::{Recorder, SeriesSnapshot, Snapshot};
 
 use crate::user_config::ProfilingPreferences;

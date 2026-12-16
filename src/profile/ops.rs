@@ -64,6 +64,9 @@ op_enum! {
         InsertExecutableBodyDocuments => "insert_executable_body_documents",
         /// Unresolved reference insert.
         InsertUnresolvedRefs => "insert_unresolved_refs",
+        /// Ambiguity record replacement (by file or by reference); rows
+        /// affected are the records written.
+        ReplaceAmbiguousCalls => "replace_ambiguous_calls",
         /// Batch file record upsert.
         UpsertFiles => "upsert_files",
         /// Single file record upsert.
@@ -219,6 +222,62 @@ op_enum! {
 }
 
 op_enum! {
+    /// Steps of reference resolution (#77), nested inside
+    /// [`IndexPhase::Resolve`] or [`SyncPhase::Resolve`]. Inside a
+    /// [`crate::profile::invocation`] each step's exclusive time is
+    /// attributed apart from the enclosing phase; outside one (index and
+    /// sync runs are not wrapped today) every span's exclusive time equals
+    /// its inclusive time.
+    ///
+    /// The three `pass_*` spans cover one whole resolution pass and tell the
+    /// run kinds apart: rows returned are the references the pass attempted,
+    /// rows affected the references it resolved. The step spans below them
+    /// record the same in every kind; series aggregate per process, so
+    /// compare kinds from separate runs.
+    ResolvePhase, "resolve" {
+        /// A full index's in-memory pass over every extracted reference.
+        PassFullIndex => "pass_full_index",
+        /// A sync pass with `TOKENSAVE_FULL_RESOLVE` set: every stored
+        /// reference is re-attempted.
+        PassForcedFull => "pass_forced_full",
+        /// A normal incremental sync pass, narrowed to touched references.
+        PassIncremental => "pass_incremental",
+        /// Loading and decoding the nodes resolution reads; rows returned
+        /// are nodes.
+        NodeLoad => "node_load",
+        /// Building the resolver's name and scope caches; rows returned are
+        /// the nodes indexed.
+        BuildCaches => "build_caches",
+        /// Reading and decoding one page of stored references; rows returned
+        /// are the references in the page.
+        RefFetch => "ref_fetch",
+        /// Narrowing a page to the references this sync could have changed,
+        /// including same-site siblings; rows returned are the references
+        /// considered, rows affected those kept.
+        RefFilter => "ref_filter",
+        /// Deleting prior resolver edges before re-resolution: rows returned
+        /// are the unique (source, line, kind, name) keys, rows affected the
+        /// edges deleted. One `DELETE` runs per attempted reference.
+        Invalidate => "invalidate",
+        /// Candidate matching; rows returned are references attempted, rows
+        /// affected references resolved.
+        Match => "match",
+        /// Cross-page finalization of ambiguities and Go selector
+        /// suppression; rows returned are resolved references in, rows
+        /// affected ambiguities out.
+        Finalize => "finalize",
+        /// Replacing ambiguity records; rows affected are records written.
+        AmbiguityWrite => "ambiguity_write",
+        /// Building edges from resolved references and, in a sync, inserting
+        /// them; rows affected are edges.
+        EdgeInsert => "edge_insert",
+        /// Propagating call edges across build-config variants; rows affected
+        /// are the propagated edges.
+        VariantPropagation => "variant_propagation",
+    }
+}
+
+op_enum! {
     /// Whole runs by kind and bucketed repository size (file count), so
     /// latency can be compared across repository sizes without recording
     /// any repository identity.
@@ -262,6 +321,7 @@ pub enum Category {
     Mcp,
     Index,
     Sync,
+    Resolve,
     Run,
 }
 
@@ -272,6 +332,7 @@ pub enum Op {
     Mcp(McpPhase),
     Index(IndexPhase),
     Sync(SyncPhase),
+    Resolve(ResolvePhase),
     Run(RunBucket),
 }
 
@@ -279,7 +340,8 @@ const DB_BASE: usize = 0;
 const MCP_BASE: usize = DB_BASE + DbOp::ALL.len();
 const INDEX_BASE: usize = MCP_BASE + McpPhase::ALL.len();
 const SYNC_BASE: usize = INDEX_BASE + IndexPhase::ALL.len();
-const RUN_BASE: usize = SYNC_BASE + SyncPhase::ALL.len();
+const RESOLVE_BASE: usize = SYNC_BASE + SyncPhase::ALL.len();
+const RUN_BASE: usize = RESOLVE_BASE + ResolvePhase::ALL.len();
 
 impl Op {
     /// Number of distinct operations, and so the number of series a
@@ -293,6 +355,7 @@ impl Op {
             Self::Mcp(op) => MCP_BASE + op as usize,
             Self::Index(op) => INDEX_BASE + op as usize,
             Self::Sync(op) => SYNC_BASE + op as usize,
+            Self::Resolve(op) => RESOLVE_BASE + op as usize,
             Self::Run(op) => RUN_BASE + op as usize,
         }
     }
@@ -308,11 +371,16 @@ impl Op {
                 .get(index - INDEX_BASE)
                 .copied()
                 .map(Self::Index)
-        } else if index < RUN_BASE {
+        } else if index < RESOLVE_BASE {
             SyncPhase::ALL
                 .get(index - SYNC_BASE)
                 .copied()
                 .map(Self::Sync)
+        } else if index < RUN_BASE {
+            ResolvePhase::ALL
+                .get(index - RESOLVE_BASE)
+                .copied()
+                .map(Self::Resolve)
         } else {
             RunBucket::ALL.get(index - RUN_BASE).copied().map(Self::Run)
         }
@@ -325,6 +393,7 @@ impl Op {
             Self::Mcp(op) => op.name(),
             Self::Index(op) => op.name(),
             Self::Sync(op) => op.name(),
+            Self::Resolve(op) => op.name(),
             Self::Run(op) => op.name(),
         }
     }
@@ -335,6 +404,7 @@ impl Op {
             Self::Mcp(_) => Category::Mcp,
             Self::Index(_) => Category::Index,
             Self::Sync(_) => Category::Sync,
+            Self::Resolve(_) => Category::Resolve,
             Self::Run(_) => Category::Run,
         }
     }
@@ -371,6 +441,12 @@ impl From<SyncPhase> for Op {
     }
 }
 
+impl From<ResolvePhase> for Op {
+    fn from(op: ResolvePhase) -> Self {
+        Self::Resolve(op)
+    }
+}
+
 impl From<RunBucket> for Op {
     fn from(op: RunBucket) -> Self {
         Self::Run(op)
@@ -403,6 +479,7 @@ mod tests {
                 Category::Mcp => "mcp.",
                 Category::Index => "index.",
                 Category::Sync => "sync.",
+                Category::Resolve => "resolve.",
                 Category::Run => "run.",
             };
             assert!(op.name().starts_with(prefix), "{}", op.name());
