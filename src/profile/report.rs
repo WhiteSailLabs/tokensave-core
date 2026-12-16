@@ -26,7 +26,7 @@ pub enum Section {
     Mcp,
     /// `db.*` operations.
     Database,
-    /// `index.*`, `sync.*` and `run.*`.
+    /// `index.*`, `sync.*`, `resolve.*` and `run.*`.
     Indexing,
 }
 
@@ -37,7 +37,7 @@ impl Section {
             Self::All => true,
             Self::Mcp => matches!(prefix, "mcp" | "tool"),
             Self::Database => prefix == "db",
-            Self::Indexing => matches!(prefix, "index" | "sync" | "run"),
+            Self::Indexing => matches!(prefix, "index" | "sync" | "resolve" | "run"),
         }
     }
 }
@@ -261,6 +261,13 @@ pub fn render_slow(merged: &BTreeMap<String, Snapshot>, threshold_ms: u64, windo
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolution_series_are_in_the_indexing_section() {
+        assert!(Section::Indexing.includes("resolve.invalidate"));
+        assert!(!Section::Database.includes("resolve.invalidate"));
+        assert!(!Section::Mcp.includes("resolve.pass_full_index"));
+    }
 
     fn series(values: &[u64]) -> SeriesSnapshot {
         let mut s = SeriesSnapshot::default();

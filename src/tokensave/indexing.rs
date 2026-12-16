@@ -2,7 +2,7 @@
 use super::query::resolve_symbol_for_edit;
 use super::*;
 use crate::debug_log::{event, Level};
-use crate::profile::{IndexPhase, SyncPhase};
+use crate::profile::{IndexPhase, ResolvePhase, SyncPhase};
 
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 
@@ -597,6 +597,28 @@ impl ScanDirPrune {
 /// `tests/incremental_resolution_test.rs` drives both modes over the same edits
 /// and asserts they agree, which is also what makes the flag a real fallback
 /// rather than a dead branch.
+/// Distinct `(source, line, kind, name)` invalidation keys in `refs`, for the
+/// resolution profile (#77). Computed only while profiling is on: one
+/// `DELETE` runs per reference either way, so the gap between this and the
+/// reference count is the redundant work set-based invalidation (#78) could
+/// remove.
+fn unique_invalidation_keys(refs: &[UnresolvedRef]) -> u64 {
+    if !crate::profile::enabled() {
+        return 0;
+    }
+    refs.iter()
+        .map(|r| {
+            (
+                r.from_node_id.as_str(),
+                r.line,
+                r.reference_kind.as_str(),
+                crate::resolution::simple_ref_name(&r.reference_name),
+            )
+        })
+        .collect::<HashSet<_>>()
+        .len() as u64
+}
+
 fn incremental_resolution_enabled() -> bool {
     std::env::var_os("TOKENSAVE_FULL_RESOLVE").is_none()
 }
@@ -897,25 +919,42 @@ impl TokenSave {
         crate::cancel::check("index")?;
         let mut ambiguities = Vec::new();
         if !all_unresolved.is_empty() {
+            let mut pass_span = crate::profile::span(ResolvePhase::PassFullIndex);
             // #253: `from_nodes` borrows from `all_nodes` rather than
             // cloning it into its caches; the remaining peak here is
             // `all_nodes` itself (#306).
+            let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
             let resolver = ReferenceResolver::from_nodes(&all_nodes);
+            caches_span.add_rows(all_nodes.len() as u64, 0);
+            caches_span.finish();
             crate::memstats::record("index:resolve:build_caches");
+            let mut match_span = crate::profile::span(ResolvePhase::Match);
             let resolution = self
                 .cpu_usage()
                 .run(|| resolver.resolve_all(&all_unresolved))?;
+            let resolved_count = resolution.resolved.len() as u64;
+            match_span.add_rows(all_unresolved.len() as u64, resolved_count);
+            match_span.finish();
             crate::memstats::record("index:resolve:refs");
             // Ties are recorded rather than dropped, so a caller can pick the
             // intended target and `dead_code` can tell "referenced, target
             // unknown" from "uncalled" (#412).
             ambiguities = resolution.ambiguous;
-            all_edges.extend(resolver.create_edges(&resolution.resolved));
+            let mut edge_span = crate::profile::span(ResolvePhase::EdgeInsert);
+            let resolved_edges = resolver.create_edges(&resolution.resolved);
+            edge_span.add_rows(0, resolved_edges.len() as u64);
+            edge_span.finish();
+            all_edges.extend(resolved_edges);
             // Propagate call edges across build-config variants (Rust `#[cfg]`
             // twins, Go platform files) so an inactive-platform definition is
             // not seen as dead merely because the call bound to its sibling (#141).
+            let mut variant_span = crate::profile::span(ResolvePhase::VariantPropagation);
             let variant_edges = crate::resolution::propagate_variant_edges(&all_nodes, &all_edges);
+            variant_span.add_rows(0, variant_edges.len() as u64);
+            variant_span.finish();
             all_edges.extend(variant_edges);
+            pass_span.add_rows(all_unresolved.len() as u64, resolved_count);
+            pass_span.finish();
         }
         crate::memstats::record("index:resolve:done");
         resolve_span.finish();
@@ -1214,16 +1253,24 @@ impl TokenSave {
         let mut attempted_refs: Vec<AmbiguityRefKey> = Vec::new();
 
         loop {
+            let mut fetch_span = crate::profile::span(ResolvePhase::RefFetch);
             let page = self
                 .db
                 .get_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
                 .await?;
+            fetch_span.add_rows(page.len() as u64, 0);
+            fetch_span.finish();
             let Some((last_id, _)) = page.last() else {
                 break;
             };
             cursor = *last_id;
             let mut refs: Vec<UnresolvedRef> = page.into_iter().map(|(_, r)| r).collect();
             total += refs.len();
+            let mut filter_span = touched.map(|_| {
+                let mut span = crate::profile::span(ResolvePhase::RefFilter);
+                span.add_rows(refs.len() as u64, 0);
+                span
+            });
             // Incremental invalidation (#484): drop the references this sync
             // provably cannot have changed the answer for. Their edges are
             // already in the table and their ambiguity records already written,
@@ -1242,6 +1289,9 @@ impl TokenSave {
                 });
             }
             if refs.is_empty() {
+                if let Some(span) = filter_span.take() {
+                    span.finish();
+                }
                 continue;
             }
             // A re-attempted reference's cleanup deletes by site, so every
@@ -1261,6 +1311,10 @@ impl TokenSave {
                 let members = self.db.get_unresolved_refs_at_sites(&sites).await?;
                 append_missing_site_refs(&mut refs, members);
             }
+            if let Some(mut span) = filter_span.take() {
+                span.add_rows(0, refs.len() as u64);
+                span.finish();
+            }
             attempted += refs.len();
             // Only the references actually re-resolved may have their ambiguity
             // records replaced — see `write_ambiguities`. Not collected for a
@@ -1270,15 +1324,27 @@ impl TokenSave {
                 attempted_refs.extend(refs.iter().map(AmbiguityRefKey::from));
             }
             crate::cancel::check("resolve")?;
-            self.db.delete_resolved_edges_for_refs(&refs).await?;
+            let mut invalidate_span = crate::profile::span(ResolvePhase::Invalidate);
+            let deleted = self
+                .db
+                .delete_resolved_edges_for_refs_counted(&refs)
+                .await?;
+            invalidate_span.add_rows(unique_invalidation_keys(&refs), deleted);
+            invalidate_span.finish();
+            let mut match_span = crate::profile::span(ResolvePhase::Match);
             let (batch_resolved, batch_ambiguous) =
                 self.cpu_usage().run(|| resolver.resolve_batch(&refs))?;
+            match_span.add_rows(refs.len() as u64, batch_resolved.len() as u64);
+            match_span.finish();
             resolved.extend(batch_resolved);
             ambiguous.extend(batch_ambiguous);
         }
 
+        let mut finalize_span = crate::profile::span(ResolvePhase::Finalize);
         resolver.finalize_ambiguous(&resolved, &mut ambiguous);
         resolver.finalize_resolved(&mut resolved);
+        finalize_span.add_rows(resolved.len() as u64, ambiguous.len() as u64);
+        finalize_span.finish();
         Ok(StreamedResolution {
             resolved,
             ambiguous,
@@ -1325,7 +1391,12 @@ impl TokenSave {
             })
             .collect();
         let list: Vec<(String, u32, String)> = sites.iter().cloned().collect();
-        self.db.delete_call_edges_at_sites(&list).await?;
+        let mut span = (!list.is_empty()).then(|| crate::profile::span(ResolvePhase::Invalidate));
+        let deleted = self.db.delete_call_edges_at_sites_counted(&list).await?;
+        if let Some(mut span) = span.take() {
+            span.add_rows(list.len() as u64, deleted);
+            span.finish();
+        }
         Ok(sites)
     }
 
@@ -2290,23 +2361,34 @@ impl TokenSave {
             let pending_refs = self.db.count_unresolved_refs().await.unwrap_or(0);
             let mut attempted_refs = 0usize;
             if pending_refs > 0 {
+                let incremental = incremental_resolution_enabled();
+                let mut pass_span = crate::profile::span(if incremental {
+                    ResolvePhase::PassIncremental
+                } else {
+                    ResolvePhase::PassForcedFull
+                });
                 // #253: `from_nodes` borrows rather than clones. #306: the
                 // load drops `docstring` and `signature`, which resolution
                 // never reads and which are unbounded TEXT. The remaining
                 // peak is the node count itself — see the sibling site in
                 // the incremental path for why it cannot be chunked.
+                let mut load_span = crate::profile::span(ResolvePhase::NodeLoad);
                 let all_nodes = self
                     .db
                     .get_all_nodes_for_resolution()
                     .await
                     .unwrap_or_default();
+                load_span.add_rows(all_nodes.len() as u64, 0);
+                load_span.finish();
                 crate::memstats::set_graph_nodes(all_nodes.len() as u64);
                 crate::memstats::record("sync:resolve:load_nodes");
+                let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
                 let resolver = ReferenceResolver::from_nodes(&all_nodes);
+                caches_span.add_rows(all_nodes.len() as u64, 0);
+                caches_span.finish();
                 crate::memstats::record("sync:resolve:build_caches");
                 // Paged rather than materialised (#482), and narrowed to the
                 // references this sync could have changed (#484).
-                let incremental = incremental_resolution_enabled();
                 let resolution = self
                     .resolve_all_streamed(&resolver, &touched, incremental)
                     .await?;
@@ -2320,19 +2402,32 @@ impl TokenSave {
                 // from `size_of` arithmetic rather than from RSS.
                 crate::memstats::record("sync:resolve:refs");
                 // See the full-index site: ambiguities are kept, not dropped.
+                let mut ambiguity_span = crate::profile::span(ResolvePhase::AmbiguityWrite);
                 self.write_ambiguities(&resolution, incremental).await?;
+                ambiguity_span.add_rows(0, resolution.ambiguous.len() as u64);
+                ambiguity_span.finish();
+                let mut edge_span = crate::profile::span(ResolvePhase::EdgeInsert);
                 let edges = resolver.create_edges(resolved_refs);
                 if !edges.is_empty() {
                     self.db.insert_edges(&edges).await?;
+                }
+                edge_span.add_rows(0, edges.len() as u64);
+                edge_span.finish();
+                if !edges.is_empty() {
                     // Propagate call edges across build-config variants (#141),
                     // from the two bounded queries rather than the whole graph
                     // (#481).
+                    let mut variant_span = crate::profile::span(ResolvePhase::VariantPropagation);
                     let variant_edges = self.propagate_variant_edges_bounded().await;
                     crate::memstats::record("sync:variants");
                     if !variant_edges.is_empty() {
                         self.db.insert_edges(&variant_edges).await?;
                     }
+                    variant_span.add_rows(0, variant_edges.len() as u64);
+                    variant_span.finish();
                 }
+                pass_span.add_rows(attempted_refs as u64, resolved_refs.len() as u64);
+                pass_span.finish();
             }
             // Reports what was re-attempted against what the table holds, so
             // the incremental narrowing (#484) is visible rather than implied.

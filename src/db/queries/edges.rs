@@ -2023,8 +2023,19 @@ impl Database {
     /// Null provenance also covers legacy rows, which cannot safely be distinguished
     /// from extractor-written edges and must be preserved.
     pub async fn delete_resolved_edges_for_refs(&self, refs: &[UnresolvedRef]) -> Result<()> {
+        self.delete_resolved_edges_for_refs_counted(refs)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::delete_resolved_edges_for_refs`], returning the number of
+    /// edges deleted, for the resolution profile (#77).
+    pub(crate) async fn delete_resolved_edges_for_refs_counted(
+        &self,
+        refs: &[UnresolvedRef],
+    ) -> Result<u64> {
         if refs.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let statement = self
             .conn()
@@ -2034,8 +2045,9 @@ impl Database {
              AND target IN (SELECT id FROM nodes WHERE name = ?4)",
             )
             .await?;
+        let mut deleted = 0u64;
         for reference in refs {
-            statement
+            let changed = statement
                 .execute(params![
                     reference.from_node_id.as_str(),
                     i64::from(reference.line),
@@ -2043,20 +2055,34 @@ impl Database {
                     crate::resolution::simple_ref_name(&reference.reference_name),
                 ])
                 .await?;
+            deleted = deleted.saturating_add(u64::try_from(changed).unwrap_or(u64::MAX));
             statement.reset();
         }
-        Ok(())
+        Ok(deleted)
     }
 
     /// Deletes the `calls` edges that call sites may have produced, each site
     /// given as (caller id, line, callee bare name), so a re-resolution of
     /// every reference at those sites can write them afresh (#597).
     pub async fn delete_call_edges_at_sites(&self, sites: &[(String, u32, String)]) -> Result<()> {
+        self.delete_call_edges_at_sites_counted(sites)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::delete_call_edges_at_sites`], returning the number of edges
+    /// deleted, for the resolution profile (#77).
+    pub(crate) async fn delete_call_edges_at_sites_counted(
+        &self,
+        sites: &[(String, u32, String)],
+    ) -> Result<u64> {
         if sites.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut deleted = 0u64;
         for (source, line, name) in sites {
-            self.conn()
+            let changed = self
+                .conn()
                 .execute(
                     "DELETE FROM edges
                      WHERE kind = 'calls' AND source = ?1 AND line = ?2
@@ -2069,7 +2095,8 @@ impl Database {
                     message: format!("failed to delete call edges at a site: {e}"),
                     operation: "delete_call_edges_at_sites".to_string(),
                 })?;
+            deleted = deleted.saturating_add(changed);
         }
-        Ok(())
+        Ok(deleted)
     }
 }

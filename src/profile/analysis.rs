@@ -87,7 +87,11 @@ fn classify_phase(name: &str) -> Option<Class> {
         "mcp.project_resolution" => Some(Class::ConnectionTransactionOverhead),
         "index.extract" | "sync.extract" => Some(Class::ParsingExtraction),
         "index.total" | "sync.total" => None,
-        n if n.starts_with("index.") || n.starts_with("sync.") => Some(Class::FreshnessSync),
+        // Whole resolution passes include their steps, like `*.total`.
+        n if n.starts_with("resolve.pass_") => None,
+        n if n.starts_with("index.") || n.starts_with("sync.") || n.starts_with("resolve.") => {
+            Some(Class::FreshnessSync)
+        }
         _ => None,
     }
 }
@@ -252,6 +256,17 @@ pub fn render_text(engine: &str, snapshot: &Snapshot, window: &str, top: usize) 
 mod tests {
     use super::*;
     use crate::profile::recorder::Repeat;
+
+    #[test]
+    fn resolution_steps_classify_like_sync_phases_and_passes_like_totals() {
+        assert_eq!(
+            classify_phase("resolve.invalidate"),
+            classify_phase("sync.resolve")
+        );
+        assert!(classify_phase("resolve.match").is_some());
+        assert_eq!(classify_phase("resolve.pass_forced_full"), None);
+        assert_eq!(classify_phase("resolve.pass_incremental"), None);
+    }
 
     fn series(count: u64, mean_us: u64) -> SeriesSnapshot {
         let mut s = SeriesSnapshot {
