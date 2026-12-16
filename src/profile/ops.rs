@@ -58,6 +58,8 @@ op_enum! {
         InsertNodes => "insert_nodes",
         /// Bulk edge insert.
         InsertEdges => "insert_edges",
+        /// Set-based deletion of resolver-written edges before re-resolution.
+        DeleteResolvedEdgesForRefs => "delete_resolved_edges_for_refs",
         /// Executable-body FTS document insert.
         InsertExecutableBodyDocuments => "insert_executable_body_documents",
         /// Unresolved reference insert.

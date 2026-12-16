@@ -2,6 +2,50 @@
 use super::*;
 use crate::profile::DbOp;
 
+/// Most invalidation keys bound to one DELETE in
+/// [`Database::delete_resolved_edges_for_refs`]. Keys travel as one JSON
+/// array parameter, so this bounds the statement's input size, not its
+/// parameter count.
+const INVALIDATION_KEYS_PER_STATEMENT: usize = 1_000;
+
+/// Deletes the resolver-written edges matching any key of a JSON array of
+/// `[source, line, kind, simple target name]` keys. The key set drives the
+/// lookup through `idx_edges_source_kind`, and edges with a null
+/// `resolved_by` (extractor-written or legacy rows) are never touched.
+const DELETE_RESOLVED_EDGES_FOR_KEYS_SQL: &str = "DELETE FROM edges WHERE id IN (
+    SELECT e.id
+    FROM json_each(?1) AS k
+    JOIN edges AS e
+      ON e.source = json_extract(k.value, '$[0]')
+     AND e.kind = json_extract(k.value, '$[2]')
+     AND e.line = json_extract(k.value, '$[1]')
+    JOIN nodes AS n
+      ON n.id = e.target
+     AND n.name = json_extract(k.value, '$[3]')
+    WHERE e.resolved_by IS NOT NULL
+)";
+
+/// The distinct invalidation keys of `refs`, sorted: (caller, line, edge
+/// kind, simple target name). References that differ only in column or in
+/// the qualifier of their name share a key, as their edges are matched by
+/// the same DELETE.
+fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, &str)> {
+    let mut keys: Vec<_> = refs
+        .iter()
+        .map(|r| {
+            (
+                r.from_node_id.as_str(),
+                r.line,
+                r.reference_kind.as_str(),
+                crate::resolution::simple_ref_name(&r.reference_name),
+            )
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// Allowed container node kinds for `get_god_classes` and `tokensave_god_class` filtering.
 const DEFAULT_GOD_CLASS_KINDS: &[&str] = &["class", "struct", "inner_class", "object", "record"];
 
@@ -2022,30 +2066,69 @@ impl Database {
     /// Removes prior resolver answers for a bounded batch before re-resolution.
     /// Null provenance also covers legacy rows, which cannot safely be distinguished
     /// from extractor-written edges and must be preserved.
+    ///
+    /// Each reference names an invalidation key (caller, line, edge kind,
+    /// simple target name), and every resolver-written edge matching a key is
+    /// removed, so same-line siblings and overloads that share a simple name
+    /// are cleared together (#630). Duplicate keys are removed first, and the
+    /// rest are bound as JSON arrays of at most
+    /// [`INVALIDATION_KEYS_PER_STATEMENT`] keys, one DELETE per array, rather
+    /// than one DELETE per reference. One bound parameter per statement keeps
+    /// clear of SQLite's parameter limit. All statements of a call run in one
+    /// write transaction, so a failure leaves every edge in place.
     pub async fn delete_resolved_edges_for_refs(&self, refs: &[UnresolvedRef]) -> Result<()> {
-        if refs.is_empty() {
+        let keys = invalidation_keys(refs);
+        if keys.is_empty() {
             return Ok(());
         }
-        let statement = self
-            .conn()
-            .prepare(
-                "DELETE FROM edges WHERE source = ?1 AND line = ?2 AND kind = ?3
-             AND resolved_by IS NOT NULL
-             AND target IN (SELECT id FROM nodes WHERE name = ?4)",
-            )
-            .await?;
-        for reference in refs {
-            statement
-                .execute(params![
-                    reference.from_node_id.as_str(),
-                    i64::from(reference.line),
-                    reference.reference_kind.as_str(),
-                    crate::resolution::simple_ref_name(&reference.reference_name),
-                ])
+        let _write_guard = self.lock_writes().await;
+        let tx_span = super::super::profiled::transaction_span();
+        self.conn()
+            .execute("BEGIN", ())
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to begin resolved edge invalidation: {e}"),
+                operation: "delete_resolved_edges_for_refs".to_string(),
+            })?;
+        let result = async {
+            for chunk in keys.chunks(INVALIDATION_KEYS_PER_STATEMENT) {
+                let json = serde_json::Value::Array(
+                    chunk
+                        .iter()
+                        .map(|(source, line, kind, name)| {
+                            serde_json::json!([source, line, kind, name])
+                        })
+                        .collect(),
+                )
+                .to_string();
+                self.profiled_execute(
+                    DbOp::DeleteResolvedEdgesForRefs,
+                    DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
+                    params![json],
+                )
                 .await?;
-            statement.reset();
+            }
+            Ok::<(), libsql::Error>(())
         }
-        Ok(())
+        .await;
+        match result {
+            Ok(()) => self
+                .conn()
+                .execute("COMMIT", ())
+                .await
+                .map(|_| tx_span.finish())
+                .map_err(|e| TokenSaveError::Database {
+                    message: format!("failed to commit resolved edge invalidation: {e}"),
+                    operation: "delete_resolved_edges_for_refs".to_string(),
+                }),
+            Err(e) => {
+                let _ = self.conn().execute("ROLLBACK", ()).await;
+                Err(TokenSaveError::Database {
+                    message: format!("failed to delete resolved edges: {e}"),
+                    operation: "delete_resolved_edges_for_refs".to_string(),
+                })
+            }
+        }
     }
 
     /// Deletes the `calls` edges that call sites may have produced, each site
@@ -2071,5 +2154,283 @@ impl Database {
                 })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod invalidation_tests {
+    use super::*;
+    use crate::profile::{self, Mode};
+
+    async fn temp_db() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = Database::initialize(&dir.path().join("graph.db"))
+            .await
+            .unwrap();
+        (dir, db)
+    }
+
+    async fn node(db: &Database, id: &str, name: &str) {
+        db.conn()
+            .execute(
+                "INSERT INTO nodes (id, kind, name, qualified_name, file_path, start_line,
+                                    end_line, start_column, end_column, updated_at)
+                 VALUES (?1, 'function', ?2, ?1, 'a.rs', 1, 1, 0, 0, 0)",
+                params![id, name],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn edge(
+        db: &Database,
+        source: &str,
+        target: &str,
+        kind: &str,
+        line: u32,
+        by: Option<i64>,
+    ) {
+        db.conn()
+            .execute(
+                "INSERT INTO edges (source, target, kind, line, resolved_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![source, target, kind, i64::from(line), by],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn edges(db: &Database) -> Vec<(String, String, String, i64)> {
+        let mut rows = db
+            .conn()
+            .query(
+                "SELECT source, target, kind, line FROM edges ORDER BY source, target, kind, line",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            out.push((
+                row.get(0).unwrap(),
+                row.get(1).unwrap(),
+                row.get(2).unwrap(),
+                row.get(3).unwrap(),
+            ));
+        }
+        out
+    }
+
+    fn reference(from: &str, name: &str, kind: EdgeKind, line: u32, column: u32) -> UnresolvedRef {
+        UnresolvedRef {
+            from_node_id: from.to_string(),
+            reference_name: name.to_string(),
+            reference_kind: kind,
+            line,
+            column,
+            file_path: "a.rs".to_string(),
+        }
+    }
+
+    fn row(source: &str, target: &str, kind: &str, line: i64) -> (String, String, String, i64) {
+        (
+            source.to_string(),
+            target.to_string(),
+            kind.to_string(),
+            line,
+        )
+    }
+
+    /// Callers `c` and `d`; three overloads named `run`, one `stop`, one `Run`.
+    async fn fixture() -> (tempfile::TempDir, Database) {
+        let (dir, db) = temp_db().await;
+        for (id, name) in [
+            ("c", "caller"),
+            ("d", "other"),
+            ("run1", "run"),
+            ("run2", "run"),
+            ("run3", "run"),
+            ("stop", "stop"),
+            ("upper", "Run"),
+        ] {
+            node(&db, id, name).await;
+        }
+        let exact = Some(ResolvedBy::ExactMatch.code());
+        // Same line, same simple name, two targets: both belong to the key.
+        edge(&db, "c", "run1", "calls", 3, exact).await;
+        edge(&db, "c", "run2", "calls", 3, exact).await;
+        // Same line, different name: a sibling with its own key.
+        edge(&db, "c", "stop", "calls", 3, exact).await;
+        // Same name on another line, kind, caller, or case: other keys.
+        edge(&db, "c", "run1", "calls", 4, exact).await;
+        edge(&db, "c", "run1", "uses", 3, exact).await;
+        edge(&db, "d", "run1", "calls", 3, exact).await;
+        edge(&db, "c", "upper", "calls", 3, exact).await;
+        // Extractor-written (null provenance) edge matching the `run` key.
+        edge(&db, "c", "run3", "calls", 3, None).await;
+        (dir, db)
+    }
+
+    #[test]
+    fn keys_are_deduplicated_by_site_kind_and_leaf() {
+        let refs = [
+            reference("c", "run", EdgeKind::Calls, 3, 1),
+            reference("c", "run", EdgeKind::Calls, 3, 9),
+            reference("c", "Foo::run", EdgeKind::Calls, 3, 12),
+            reference("c", "self.run", EdgeKind::Calls, 3, 20),
+            reference("c", "run", EdgeKind::Uses, 3, 1),
+            reference("c", "stop", EdgeKind::Calls, 3, 1),
+        ];
+        let keys = invalidation_keys(&refs);
+        assert_eq!(
+            keys,
+            vec![
+                ("c", 3, "calls", "run"),
+                ("c", 3, "calls", "stop"),
+                ("c", 3, "uses", "run")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn deletes_every_resolved_edge_of_a_key_and_nothing_else() {
+        let (_dir, db) = fixture().await;
+        db.delete_resolved_edges_for_refs(&[
+            reference("c", "run", EdgeKind::Calls, 3, 1),
+            reference("c", "Foo::run", EdgeKind::Calls, 3, 7),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(
+            edges(&db).await,
+            vec![
+                row("c", "run1", "calls", 4),
+                row("c", "run1", "uses", 3),
+                row("c", "run3", "calls", 3),
+                row("c", "stop", "calls", 3),
+                row("c", "upper", "calls", 3),
+                row("d", "run1", "calls", 3),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn null_provenance_edges_survive_a_matching_key() {
+        let (_dir, db) = fixture().await;
+        db.delete_resolved_edges_for_refs(&[reference("c", "run", EdgeKind::Calls, 3, 1)])
+            .await
+            .unwrap();
+        let after = edges(&db).await;
+        assert!(after.contains(&row("c", "run3", "calls", 3)));
+        assert!(!after.contains(&row("c", "run1", "calls", 3)));
+        assert!(!after.contains(&row("c", "run2", "calls", 3)));
+    }
+
+    #[tokio::test]
+    async fn empty_and_unmatched_refs_change_nothing() {
+        let (_dir, db) = fixture().await;
+        let before = edges(&db).await;
+        db.delete_resolved_edges_for_refs(&[]).await.unwrap();
+        db.delete_resolved_edges_for_refs(&[
+            reference("c", "missing", EdgeKind::Calls, 3, 1),
+            reference("nobody", "run", EdgeKind::Calls, 3, 1),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(edges(&db).await, before);
+    }
+
+    /// Matches the per-reference DELETE this replaced, over more keys than
+    /// one statement binds, with duplicates spread across chunks.
+    #[tokio::test]
+    async fn chunked_deletion_matches_per_reference_deletion() {
+        let (_dir, db) = temp_db().await;
+        node(&db, "c", "caller").await;
+        let targets = 7;
+        for t in 0..targets {
+            node(&db, &format!("t{t}"), &format!("f{}", t % 3)).await;
+        }
+        let lines = u32::try_from(INVALIDATION_KEYS_PER_STATEMENT).unwrap() + 250;
+        let exact = Some(ResolvedBy::ExactMatch.code());
+        for line in 0..lines {
+            let by = if line % 5 == 0 { None } else { exact };
+            edge(&db, "c", &format!("t{}", line % targets), "calls", line, by).await;
+        }
+        let mut refs: Vec<UnresolvedRef> = (0..lines)
+            .filter(|line| line % 2 == 0)
+            .map(|line| reference("c", &format!("f{}", line % 3), EdgeKind::Calls, line, 0))
+            .collect();
+        refs.extend(refs.clone());
+
+        let mut expected = edges(&db).await;
+        let names = ["f0", "f1", "f2"];
+        expected.retain(|(_, target, _, line)| {
+            let line = u32::try_from(*line).unwrap();
+            let t: usize = target[1..].parse().unwrap();
+            let name = names[t % 3];
+            let resolved = line % 5 != 0;
+            let keyed = line % 2 == 0 && names[(line % 3) as usize] == name;
+            !(resolved && keyed)
+        });
+
+        let _guard = profile::TEST_MODE_LOCK.lock().await;
+        profile::set_mode(Mode::Light);
+        let recorder = profile::recorder().unwrap();
+        let _ = recorder.drain();
+        db.delete_resolved_edges_for_refs(&refs).await.unwrap();
+        let snap = recorder.drain();
+        profile::set_mode(Mode::Off);
+
+        assert_eq!(edges(&db).await, expected);
+        let distinct = invalidation_keys(&refs).len();
+        let statements = distinct.div_ceil(INVALIDATION_KEYS_PER_STATEMENT);
+        assert!(statements >= 1 && statements < refs.len());
+        let series = snap
+            .get(DbOp::DeleteResolvedEdgesForRefs.name())
+            .cloned()
+            .unwrap_or_default();
+        // Other tests may record concurrently under the same op.
+        assert!(series.count >= u64::try_from(statements).unwrap());
+    }
+
+    /// A failure in a later chunk restores the edges an earlier chunk of the
+    /// same call already deleted.
+    #[tokio::test]
+    async fn a_failed_chunk_rolls_back_the_whole_call() {
+        let (_dir, db) = fixture().await;
+        let exact = Some(ResolvedBy::ExactMatch.code());
+        edge(&db, "c", "stop", "calls", 5_000, exact).await;
+        let before = edges(&db).await;
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_invalidation BEFORE DELETE ON edges
+                 WHEN OLD.target = 'stop' AND OLD.line = 5000
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .await
+            .unwrap();
+        // Keys sort by line: `run` at line 3 lands in the first chunk, the
+        // fillers push `stop` at line 5000 into the second.
+        let mut refs = vec![reference("c", "run", EdgeKind::Calls, 3, 1)];
+        let fillers = u32::try_from(INVALIDATION_KEYS_PER_STATEMENT).unwrap();
+        refs.extend((10..10 + fillers).map(|line| reference("c", "zzz", EdgeKind::Calls, line, 0)));
+        refs.push(reference("c", "stop", EdgeKind::Calls, 5_000, 0));
+        assert!(invalidation_keys(&refs).len() > INVALIDATION_KEYS_PER_STATEMENT);
+
+        let error = db.delete_resolved_edges_for_refs(&refs).await.unwrap_err();
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert_eq!(edges(&db).await, before);
+
+        // No transaction was left open: the next call commits.
+        db.conn()
+            .execute_batch("DROP TRIGGER fail_invalidation")
+            .await
+            .unwrap();
+        db.delete_resolved_edges_for_refs(&refs).await.unwrap();
+        let after = edges(&db).await;
+        assert!(!after.contains(&row("c", "run1", "calls", 3)));
+        assert!(!after.contains(&row("c", "stop", "calls", 5_000)));
+        assert!(after.contains(&row("c", "stop", "calls", 3)));
     }
 }
