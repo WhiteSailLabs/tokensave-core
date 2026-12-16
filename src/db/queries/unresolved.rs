@@ -325,7 +325,7 @@ impl Database {
             .conn()
             .query(
                 "SELECT COUNT(*) FROM unresolved_refs
-                 WHERE reference_kind = 'calls' AND reference_leaf = ?1",
+                 WHERE reference_kind IN ('calls', 'deferred_calls') AND reference_leaf = ?1",
                 params![name],
             )
             .await
@@ -351,21 +351,21 @@ impl Database {
                 "WITH selected AS (
                      SELECT from_node_id, reference_name, reference_kind, line, col, file_path
                      FROM unresolved_refs
-                     WHERE reference_kind = 'calls' AND reference_leaf = ?1
+                     WHERE reference_kind IN ('calls', 'deferred_calls') AND reference_leaf = ?1
                      ORDER BY file_path, line, col, id
                      LIMIT ?2
                  )
                  SELECT r.from_node_id, r.reference_name, r.line, r.col, r.file_path,
-                        t.id, t.qualified_name, a.candidate_node_ids
+                        t.id, t.qualified_name, a.candidate_node_ids, r.reference_kind
                  FROM selected r
                  LEFT JOIN edges e
-                   ON e.source = r.from_node_id AND e.line = r.line AND e.kind = 'calls'
+                   ON e.source = r.from_node_id AND e.line = r.line AND e.kind = r.reference_kind
                  LEFT JOIN nodes t ON t.id = e.target AND t.name = ?1
                  LEFT JOIN ambiguous_calls a
                    ON a.from_node_id = r.from_node_id
                   AND a.reference_name = r.reference_name
                   AND a.line = r.line
-                 ORDER BY r.file_path, r.line, r.col, t.qualified_name",
+                 ORDER BY r.file_path, r.line, r.col, r.reference_kind, t.qualified_name",
                 params![name, i64::try_from(limit).unwrap_or(i64::MAX)],
             )
             .await
@@ -382,13 +382,17 @@ impl Database {
             let reference = UnresolvedRef {
                 from_node_id: get_string_lossy(&row, 0).unwrap_or_default(),
                 reference_name: get_string_lossy(&row, 1).unwrap_or_default(),
-                reference_kind: EdgeKind::Calls,
+                reference_kind: get_string_lossy(&row, 8)
+                    .ok()
+                    .and_then(|kind| kind.parse().ok())
+                    .unwrap_or(EdgeKind::Calls),
                 line: row.get::<i64>(2).unwrap_or(0) as u32,
                 column: row.get::<i64>(3).unwrap_or(0) as u32,
                 file_path: get_string_lossy(&row, 4).unwrap_or_default(),
             };
             let same_site = out.last().is_some_and(|item| {
                 item.reference.from_node_id == reference.from_node_id
+                    && item.reference.reference_kind == reference.reference_kind
                     && item.reference.reference_name == reference.reference_name
                     && item.reference.line == reference.line
                     && item.reference.column == reference.column

@@ -85,8 +85,7 @@ pub struct GraphTraverser<'a> {
 
 /// True for a node kind that an `instantiates` edge can connect: the same
 /// set the resolver accepts as a target for one. Every other kind, which is
-/// every function and method, keeps the single-kind query, so a graph with
-/// no hierarchy pays nothing for it.
+/// every function and method, follows invocation edges only.
 fn is_hierarchy_kind(kind: &NodeKind) -> bool {
     matches!(
         kind,
@@ -99,9 +98,13 @@ fn is_hierarchy_kind(kind: &NodeKind) -> bool {
 // `is_hierarchy_node`; no call site passes an ambiguous boolean literal.
 fn edge_kinds_for(hierarchy: bool) -> &'static [EdgeKind] {
     if hierarchy {
-        &[EdgeKind::Calls, EdgeKind::Instantiates]
+        &[
+            EdgeKind::Calls,
+            EdgeKind::DeferredCalls,
+            EdgeKind::Instantiates,
+        ]
     } else {
-        &[EdgeKind::Calls]
+        &[EdgeKind::Calls, EdgeKind::DeferredCalls]
     }
 }
 
@@ -401,7 +404,7 @@ impl<'a> GraphTraverser<'a> {
 
     /// Gets all nodes that call the given node, up to `max_depth` levels.
     ///
-    /// Follows incoming `Calls` edges to find callers transitively.
+    /// Follows incoming `Calls` and `DeferredCalls` edges to find callers transitively.
     pub async fn get_callers(&self, node_id: &str, max_depth: usize) -> Result<Vec<(Node, Edge)>> {
         Ok(self
             .get_callers_with_depth(node_id, max_depth)
@@ -616,7 +619,7 @@ impl<'a> GraphTraverser<'a> {
 
     /// Gets all nodes that the given node calls, up to `max_depth` levels.
     ///
-    /// Follows outgoing `Calls` edges to find callees transitively.
+    /// Follows outgoing `Calls` and `DeferredCalls` edges to find callees transitively.
     pub async fn get_callees(&self, node_id: &str, max_depth: usize) -> Result<Vec<(Node, Edge)>> {
         profile::measure(
             McpPhase::GraphTraversal,
@@ -784,8 +787,8 @@ impl<'a> GraphTraverser<'a> {
 
     /// Builds a bidirectional call graph around a node.
     ///
-    /// Combines BFS over outgoing `Calls` edges (callees) and BFS over
-    /// incoming `Calls` edges (callers) up to the specified `depth`.
+    /// Combines outgoing and incoming traversal over immediate and deferred
+    /// calls, up to the specified `depth`.
     pub async fn get_call_graph(&self, node_id: &str, depth: usize) -> Result<Subgraph> {
         debug_assert!(
             !node_id.is_empty(),
@@ -795,7 +798,7 @@ impl<'a> GraphTraverser<'a> {
         // Outgoing (callees)
         let outgoing_opts = TraversalOptions {
             max_depth: depth as u32,
-            edge_kinds: Some(vec![EdgeKind::Calls]),
+            edge_kinds: Some(edge_kinds_for(false).to_vec()),
             node_kinds: None,
             direction: TraversalDirection::Outgoing,
             limit: u32::MAX,
@@ -806,7 +809,7 @@ impl<'a> GraphTraverser<'a> {
         // Incoming (callers)
         let incoming_opts = TraversalOptions {
             max_depth: depth as u32,
-            edge_kinds: Some(vec![EdgeKind::Calls]),
+            edge_kinds: Some(edge_kinds_for(false).to_vec()),
             node_kinds: None,
             direction: TraversalDirection::Incoming,
             limit: u32::MAX,
@@ -1244,7 +1247,8 @@ impl<'a> GraphTraverser<'a> {
 fn edge_kind_priority(kind: EdgeKind) -> u8 {
     match kind {
         EdgeKind::Calls => 0,
-        _ => 1,
+        EdgeKind::DeferredCalls => 1,
+        _ => 2,
     }
 }
 
@@ -1266,8 +1270,8 @@ fn is_container_kind(kind: &NodeKind) -> bool {
 mod hierarchy_edge_kinds {
     use super::*;
 
-    /// A function or method keeps the single-kind query, so a graph with no
-    /// `instantiates` edges pays nothing for the hierarchy rule.
+    /// Functions and methods follow invocation edges without querying
+    /// `instantiates` edges, which belong to hierarchy traversal.
     #[test]
     fn only_hierarchy_kinds_follow_instantiates() {
         assert!(is_hierarchy_kind(&NodeKind::Module));
@@ -1282,10 +1286,17 @@ mod hierarchy_edge_kinds {
         ] {
             assert!(!is_hierarchy_kind(&kind), "{kind:?}");
         }
-        assert_eq!(edge_kinds_for(false), &[EdgeKind::Calls]);
+        assert_eq!(
+            edge_kinds_for(false),
+            &[EdgeKind::Calls, EdgeKind::DeferredCalls]
+        );
         assert_eq!(
             edge_kinds_for(true),
-            &[EdgeKind::Calls, EdgeKind::Instantiates]
+            &[
+                EdgeKind::Calls,
+                EdgeKind::DeferredCalls,
+                EdgeKind::Instantiates
+            ]
         );
     }
 }

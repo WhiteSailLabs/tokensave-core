@@ -331,7 +331,7 @@ impl<'a> GraphQueryManager<'a> {
              AND NOT EXISTS (
                  SELECT 1 FROM edges
                  WHERE target = nodes.id
-                 AND kind IN ('calls', 'implements', 'extends', 'type_of', 'returns', 'receives', 'uses')
+                 AND kind IN ('calls', 'deferred_calls', 'implements', 'extends', 'type_of', 'returns', 'receives', 'uses')
              )
              AND id NOT IN (
                  SELECT target FROM edges
@@ -451,7 +451,7 @@ impl<'a> GraphQueryManager<'a> {
 
     /// Gets the file paths that the given file depends on.
     ///
-    /// Examines outgoing `Uses` and `Calls` edges from all nodes in the
+    /// Examines outgoing `Uses`, `Calls`, and `DeferredCalls` edges from all nodes in the
     /// specified file. Returns the deduplicated set of target file paths,
     /// excluding the source file itself.
     pub async fn get_file_dependencies(&self, file_path: &str) -> Result<Vec<String>> {
@@ -462,7 +462,7 @@ impl<'a> GraphQueryManager<'a> {
 
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let placeholders: Vec<String> = (1..=node_ids.len()).map(|i| format!("?{i}")).collect();
-        let kind_filter = "('uses', 'calls')";
+        let kind_filter = "('uses', 'calls', 'deferred_calls')";
 
         let sql = format!(
             "SELECT DISTINCT e.target FROM edges e \
@@ -516,7 +516,7 @@ impl<'a> GraphQueryManager<'a> {
 
     /// Gets the file paths that depend on the given file.
     ///
-    /// Examines incoming `Uses` and `Calls` edges to all nodes in the
+    /// Examines incoming `Uses`, `Calls`, and `DeferredCalls` edges to all nodes in the
     /// specified file. Returns the deduplicated set of source file paths,
     /// excluding the target file itself.
     pub async fn get_file_dependents(&self, file_path: &str) -> Result<Vec<String>> {
@@ -527,7 +527,7 @@ impl<'a> GraphQueryManager<'a> {
 
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let placeholders: Vec<String> = (1..=node_ids.len()).map(|i| format!("?{i}")).collect();
-        let kind_filter = "('uses', 'calls')";
+        let kind_filter = "('uses', 'calls', 'deferred_calls')";
 
         let sql = format!(
             "SELECT DISTINCT e.source FROM edges e \
@@ -611,8 +611,8 @@ impl<'a> GraphQueryManager<'a> {
 
     /// Builds a file-level directed adjacency map from the code graph.
     ///
-    /// For each file, collects the files it depends on via `calls` and
-    /// `uses` (imports) edges. Self-edges are excluded. `implements` and
+    /// For each file, collects the files it depends on via `calls`,
+    /// `deferred_calls`, and `uses` edges. Self-edges are excluded. `implements` and
     /// `extends` are intentionally **not** followed: the Rust resolver
     /// fuzzy-binds `impl Debug for T` and similar to whatever node happens
     /// to share the trait's short name, which on real codebases produces
@@ -630,7 +630,7 @@ impl<'a> GraphQueryManager<'a> {
                    FROM edges e \
                    JOIN nodes n1 ON e.source = n1.id \
                    JOIN nodes n2 ON e.target = n2.id \
-                   WHERE e.kind IN ('calls', 'uses') \
+                   WHERE e.kind IN ('calls', 'deferred_calls', 'uses') \
                    AND n1.file_path != n2.file_path";
 
         let mut rows = self

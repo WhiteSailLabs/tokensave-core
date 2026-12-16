@@ -170,6 +170,9 @@ pub(super) fn split_swift_call_selector(name: &str) -> (&str, Option<Vec<&str>>)
 /// (Python/TS/JS/Java/Swift receiver call), stripping any trailing Swift
 /// argument-label selector `(label1:label2:)`.
 pub fn simple_ref_name(name: &str) -> &str {
+    if let Some(leaf) = crate::extraction::java_calls::constructor_reference_leaf(name) {
+        return leaf;
+    }
     let (base, _) = split_swift_call_selector(name);
     let after_path = base.rsplit("::").next().unwrap_or(base);
     after_path.rsplit('.').next().unwrap_or(after_path)
@@ -996,6 +999,12 @@ impl<'a> ReferenceResolver<'a> {
     pub fn resolve_one(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
         if let frameworks::Dispatch::Handled(result) = frameworks::resolve(self, uref) {
             return result;
+        }
+        if uref.reference_kind == EdgeKind::Uses
+            && lang_from_path(&uref.file_path) == "java"
+            && crate::extraction::java_calls::is_method_reference(&uref.reference_name)
+        {
+            return self.resolve_java_method_reference(uref);
         }
         // Skip `Uses` edges whose reference name is a stdlib, external crate,
         // or wildcard import path. These create false cross-file edges when
@@ -3108,8 +3117,10 @@ impl<'a> ReferenceResolver<'a> {
     }
 
     fn is_java_extractor_bound_call(&self, uref: &UnresolvedRef) -> bool {
-        uref.reference_kind == EdgeKind::Calls
-            && lang_from_path(&uref.file_path) == "java"
+        matches!(
+            uref.reference_kind,
+            EdgeKind::Calls | EdgeKind::DeferredCalls
+        ) && lang_from_path(&uref.file_path) == "java"
             && (uref
                 .reference_name
                 .starts_with(crate::extraction::JAVA_LOCAL_CALL_REF_PREFIX)
@@ -3174,8 +3185,10 @@ impl<'a> ReferenceResolver<'a> {
         {
             return None;
         }
-        if uref.reference_kind != EdgeKind::Calls
-            || self.is_java_extractor_bound_call(uref)
+        if !matches!(
+            uref.reference_kind,
+            EdgeKind::Calls | EdgeKind::DeferredCalls
+        ) || self.is_java_extractor_bound_call(uref)
             || (is_java_method_call(uref) && !has_unknown_java_receiver(uref))
         {
             return None;
@@ -3259,8 +3272,10 @@ impl<'a> ReferenceResolver<'a> {
 }
 
 fn is_java_method_call(reference: &UnresolvedRef) -> bool {
-    reference.reference_kind == EdgeKind::Calls
-        && lang_from_path(&reference.file_path) == "java"
+    matches!(
+        reference.reference_kind,
+        EdgeKind::Calls | EdgeKind::DeferredCalls
+    ) && lang_from_path(&reference.file_path) == "java"
         && !reference.reference_name.starts_with("new ")
         && (reference.reference_name.contains('.') || reference.reference_name.contains("::"))
 }
@@ -3693,7 +3708,7 @@ fn kind_compatible(uref: &UnresolvedRef, target_kind: &NodeKind) -> bool {
                 | NodeKind::Macro
                 | NodeKind::Property
         ),
-        EdgeKind::Calls => matches!(
+        EdgeKind::Calls | EdgeKind::DeferredCalls => matches!(
             target_kind,
             NodeKind::Function
                 | NodeKind::Method

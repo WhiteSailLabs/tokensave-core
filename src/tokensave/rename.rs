@@ -156,6 +156,7 @@ const REF_LOOKAHEAD_LINES: usize = 3;
 /// `contains`, `annotates` and `documents` are structural, not references.
 const REFERENCE_KINDS: &[EdgeKind] = &[
     EdgeKind::Calls,
+    EdgeKind::DeferredCalls,
     EdgeKind::Uses,
     EdgeKind::Implements,
     EdgeKind::Extends,

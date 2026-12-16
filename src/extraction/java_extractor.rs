@@ -1,12 +1,14 @@
 /// Tree-sitter based Java source code extractor.
 ///
 /// Parses Java source files and emits nodes and edges for the code graph.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Tree};
 
-use super::java_calls::{type_name, with_dimensions, Invocation, Receiver, MAX_CHAIN_DEPTH};
+use super::java_calls::{
+    encode_method_reference, type_name, with_dimensions, Invocation, Receiver, MAX_CHAIN_DEPTH,
+};
 use crate::extraction::complexity::{count_complexity, JAVA_COMPLEXITY};
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
@@ -49,6 +51,7 @@ struct ExtractionState {
     body_class_methods: Option<BodyClassMethods>,
     has_local_classes: bool,
     local_receiver_methods: HashMap<usize, BodyClassMethods>,
+    initializer_ids: HashSet<String>,
 }
 
 impl ExtractionState {
@@ -72,6 +75,7 @@ impl ExtractionState {
             body_class_methods: None,
             has_local_classes: false,
             local_receiver_methods: HashMap::new(),
+            initializer_ids: HashSet::new(),
         }
     }
 
@@ -202,7 +206,16 @@ impl JavaExtractor {
             "method_declaration" => Self::visit_method(state, node),
             "constructor_declaration" => Self::visit_constructor(state, node),
             "field_declaration" => Self::visit_field(state, node),
-            "static_initializer" => Self::visit_static_initializer(state, node),
+            "static_initializer" => Self::visit_initializer(state, node, "<static_init>"),
+            // A block without a lambda or method reference keeps the generic walk,
+            // so classes declared in it stay under the enclosing type, not an `InitBlock`.
+            "block"
+                if node.parent().is_some_and(Self::is_type_body)
+                    && !Self::is_anonymous_member(node)
+                    && Self::contains_deferred_reference(node) =>
+            {
+                Self::visit_initializer(state, node, "<init>");
+            }
             "marker_annotation" | "annotation" => {
                 // Annotations at the top level (not inside modifiers) are visited here.
                 // But most annotations are inside modifiers of declarations; those are
@@ -421,7 +434,7 @@ impl JavaExtractor {
                 let mut cursor = body.walk();
                 for member in body.named_children(&mut cursor) {
                     if matches!(member.kind(), "field_declaration" | "block") {
-                        Self::extract_call_sites(state, member, &id);
+                        Self::extract_call_sites(state, member, &id, Some(EdgeKind::Calls));
                     }
                 }
             }
@@ -847,6 +860,31 @@ impl JavaExtractor {
         }
     }
 
+    /// Keep overloads distinct when several declarations start on one line.
+    fn callable_id(
+        state: &ExtractionState,
+        node: TsNode<'_>,
+        kind: &NodeKind,
+        name: &str,
+    ) -> String {
+        let position = node.start_position();
+        let repeated = std::iter::successors(node.prev_named_sibling(), TsNode::prev_named_sibling)
+            .take_while(|sibling| sibling.start_position().row == position.row)
+            .any(|sibling| {
+                sibling.kind() == node.kind()
+                    && Self::extract_name(state, sibling).as_deref() == Some(name)
+            });
+        if repeated {
+            state.node_id(
+                kind,
+                &format!("{name}@{}", position.column),
+                position.row as u32,
+            )
+        } else {
+            state.node_id(kind, name, position.row as u32)
+        }
+    }
+
     fn visit_method(state: &mut ExtractionState, node: TsNode<'_>) {
         let name = Self::extract_name(state, node).unwrap_or_else(|| "<anonymous>".to_string());
         let visibility = Self::extract_java_visibility(node, state);
@@ -861,7 +899,7 @@ impl JavaExtractor {
         let has_body = Self::has_method_body(node);
         let kind = Self::method_kind(state, node, has_body);
 
-        let id = state.node_id(&kind, &name, start_line);
+        let id = Self::callable_id(state, node, &kind, &name);
         let metrics = count_complexity(node, &JAVA_COMPLEXITY, &state.source);
 
         let graph_node = Node {
@@ -915,7 +953,7 @@ impl JavaExtractor {
 
         // Extract call sites from the method body.
         if has_body {
-            Self::extract_call_sites(state, node, &id);
+            Self::extract_call_sites(state, node, &id, Some(EdgeKind::Calls));
             Self::visit_body_classes(state, node, &name, &id);
         }
     }
@@ -931,7 +969,7 @@ impl JavaExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = state.node_id(&NodeKind::Constructor, &name, start_line);
+        let id = Self::callable_id(state, node, &NodeKind::Constructor, &name);
         let metrics = count_complexity(node, &JAVA_COMPLEXITY, &state.source);
 
         let graph_node = Node {
@@ -981,7 +1019,7 @@ impl JavaExtractor {
         Self::extract_type_refs(state, node, &id);
 
         // Extract call sites from the constructor body.
-        Self::extract_call_sites(state, node, &id);
+        Self::extract_call_sites(state, node, &id, Some(EdgeKind::Calls));
         Self::visit_body_classes(state, node, &name, &id);
     }
 
@@ -1015,7 +1053,7 @@ impl JavaExtractor {
                     let graph_node = Node {
                         id: id.clone(),
                         kind: NodeKind::Field,
-                        name: field_name,
+                        name: field_name.clone(),
                         qualified_name,
                         file_path: state.file_path.clone(),
                         start_line,
@@ -1048,11 +1086,15 @@ impl JavaExtractor {
                     if let Some(parent_id) = state.parent_node_id() {
                         state.edges.push(Edge {
                             source: parent_id.to_string(),
-                            target: id,
+                            target: id.clone(),
                             kind: EdgeKind::Contains,
                             line: Some(start_line),
                             resolved_by: None,
                         });
+                    }
+                    if !Self::is_anonymous_member(node) {
+                        Self::extract_call_sites(state, child, &id, None);
+                        Self::visit_lambda_classes(state, child, &field_name, &id);
                     }
                 }
                 if !cursor.goto_next_sibling() {
@@ -1062,20 +1104,24 @@ impl JavaExtractor {
         }
     }
 
-    /// Extract a static initializer block.
-    fn visit_static_initializer(state: &mut ExtractionState, node: TsNode<'_>) {
+    /// Keep the first initializer's line-based name and distinguish later blocks by column.
+    fn visit_initializer(state: &mut ExtractionState, node: TsNode<'_>, marker: &str) {
         let start_line = node.start_position().row as u32;
         let end_line = node.end_position().row as u32;
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
-        let name = format!("<static_init>:{start_line}");
+        let mut name = format!("{marker}:{start_line}");
+        let mut id = state.node_id(&NodeKind::InitBlock, &name, start_line);
+        if !state.initializer_ids.insert(id.clone()) {
+            name = format!("{name}@{start_column}");
+            id = state.node_id(&NodeKind::InitBlock, &name, start_line);
+        }
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = state.node_id(&NodeKind::InitBlock, &name, start_line);
 
         let graph_node = Node {
             id: id.clone(),
             kind: NodeKind::InitBlock,
-            name,
+            name: name.clone(),
             qualified_name,
             file_path: state.file_path.clone(),
             start_line,
@@ -1083,7 +1129,11 @@ impl JavaExtractor {
             end_line,
             start_column,
             end_column,
-            signature: Some("static { ... }".to_string()),
+            signature: Some(if node.kind() == "static_initializer" {
+                "static { ... }".to_string()
+            } else {
+                "{ ... }".to_string()
+            }),
             docstring: None,
             visibility: Visibility::Private,
             is_async: false,
@@ -1108,11 +1158,55 @@ impl JavaExtractor {
         if let Some(parent_id) = state.parent_node_id() {
             state.edges.push(Edge {
                 source: parent_id.to_string(),
-                target: id,
+                target: id.clone(),
                 kind: EdgeKind::Contains,
                 line: Some(start_line),
                 resolved_by: None,
             });
+        }
+        Self::extract_call_sites(state, node, &id, None);
+        if node.kind() == "block" {
+            Self::visit_body_classes(state, node, &name, &id);
+        } else {
+            Self::visit_lambda_classes(state, node, &name, &id);
+        }
+    }
+
+    fn is_anonymous_member(node: TsNode<'_>) -> bool {
+        node.parent()
+            .and_then(|body| body.parent())
+            .is_some_and(|owner| owner.kind() == "object_creation_expression")
+    }
+
+    fn contains_deferred_reference(node: TsNode<'_>) -> bool {
+        if matches!(node.kind(), "lambda_expression" | "method_reference") {
+            return true;
+        }
+        let mut cursor = node.walk();
+        let found = node.named_children(&mut cursor).any(|child| {
+            !matches!(child.kind(), "class_declaration" | "class_body")
+                && Self::contains_deferred_reference(child)
+        });
+        found
+    }
+
+    // Existing initializer coverage stays narrow. Discover body classes only
+    // below a lambda here; its nested methods then start independent walks.
+    fn visit_lambda_classes(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        owner_name: &str,
+        owner_id: &str,
+    ) {
+        match node.kind() {
+            "lambda_expression" => Self::visit_body_classes(state, node, owner_name, owner_id),
+            "class_declaration" | "class_body" => {}
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    Self::visit_lambda_classes(state, child, owner_name, owner_id);
+                }
+            }
         }
     }
 
@@ -1993,7 +2087,7 @@ impl JavaExtractor {
                 }
             }
             let kind = Self::method_kind(state, method, Self::has_method_body(method));
-            let id = state.node_id(&kind, &name, method.start_position().row as u32);
+            let id = Self::callable_id(state, method, &kind, &name);
             by_name.entry(name).or_default().push(BodyClassMethod {
                 id,
                 parameter_count,
@@ -2049,7 +2143,12 @@ impl JavaExtractor {
         Some(target.id.clone())
     }
 
-    fn extract_method_call(state: &mut ExtractionState, invocation: TsNode<'_>, caller: &str) {
+    fn extract_method_call(
+        state: &mut ExtractionState,
+        invocation: TsNode<'_>,
+        caller: &str,
+        kind: EdgeKind,
+    ) {
         let mut name = Self::extract_method_invocation_name(state, invocation);
         let object = invocation.child_by_field_name("object");
         let local = object.and_then(|object| Self::local_receiver_class(state, object));
@@ -2081,7 +2180,7 @@ impl JavaExtractor {
             state.edges.push(Edge {
                 source: caller.to_string(),
                 target,
-                kind: EdgeKind::Calls,
+                kind,
                 line: Some(invocation.start_position().row as u32),
                 resolved_by: None,
             });
@@ -2093,7 +2192,7 @@ impl JavaExtractor {
         state.unresolved_refs.push(UnresolvedRef {
             from_node_id: caller.to_string(),
             reference_name: name,
-            reference_kind: EdgeKind::Calls,
+            reference_kind: kind,
             line: invocation.start_position().row as u32,
             column: invocation.start_position().column as u32,
             file_path: state.file_path.clone(),
@@ -2388,44 +2487,84 @@ impl JavaExtractor {
         type_name(ty, &state.source)
     }
 
-    fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
+    /// Walk calls but keep class methods under their own graph nodes.
+    /// Initializers outside an anonymous body only start emitting calls once
+    /// the walk reaches a deferred body.
+    fn extract_call_sites(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        caller: &str,
+        kind: Option<EdgeKind>,
+    ) {
         let mut cursor = node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                match child.kind() {
-                    "method_invocation" => {
-                        Self::extract_method_call(state, child, fn_node_id);
-                        // Recurse for nested calls inside arguments, etc.
-                        Self::extract_call_sites(state, child, fn_node_id);
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "method_declaration"
+                | "constructor_declaration"
+                | "class_declaration"
+                | "class_body" => continue,
+                "lambda_expression" => {
+                    Self::extract_call_sites(state, child, caller, Some(EdgeKind::DeferredCalls));
+                    continue;
+                }
+                "method_reference" => Self::extract_method_reference(state, child, caller),
+                "method_invocation" => {
+                    if let Some(kind) = kind {
+                        Self::extract_method_call(state, child, caller, kind);
                     }
-                    "object_creation_expression" => {
+                }
+                "object_creation_expression" => {
+                    if let Some(reference_kind) = kind {
                         let type_name = Self::extract_object_creation_type(state, child);
                         state.unresolved_refs.push(UnresolvedRef {
-                            from_node_id: fn_node_id.to_string(),
+                            from_node_id: caller.to_string(),
                             reference_name: format!("new {type_name}"),
-                            reference_kind: EdgeKind::Calls,
+                            reference_kind,
                             line: child.start_position().row as u32,
                             column: child.start_position().column as u32,
                             file_path: state.file_path.clone(),
                         });
-                        // Recurse for nested calls.
-                        Self::extract_call_sites(state, child, fn_node_id);
-                    }
-                    // Skip nested method/constructor declarations.
-                    "method_declaration"
-                    | "constructor_declaration"
-                    | "class_declaration"
-                    | "class_body" => {}
-                    _ => {
-                        Self::extract_call_sites(state, child, fn_node_id);
                     }
                 }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+                _ => {}
             }
+            Self::extract_call_sites(state, child, caller, kind);
         }
+    }
+
+    fn extract_method_reference(state: &mut ExtractionState, node: TsNode<'_>, caller: &str) {
+        let mut cursor = node.walk();
+        let mut children = node.children(&mut cursor).filter(|child| !child.is_extra());
+        let (Some(object), Some(member)) = (children.next(), children.last()) else {
+            return;
+        };
+        let constructor = member.kind() == "new";
+        let receiver = if constructor || type_name(object, &state.source).is_some() {
+            let name = type_name(object, &state.source).or_else(|| {
+                matches!(object.kind(), "identifier" | "field_access")
+                    .then(|| state.node_text(object))
+            });
+            let local = state
+                .has_local_classes
+                .then(|| Self::visible_local_class(state, object))
+                .flatten();
+            match (local, name) {
+                (Some(local), _) => Self::local_receiver_evidence(state, local, true),
+                (None, Some(name)) => Receiver::Type(name),
+                (None, None) => Receiver::Unknown,
+            }
+        } else {
+            Self::call_receiver(state, object, 0)
+        };
+        let spelling = format!("{}::{}", state.node_text(object), state.node_text(member));
+        state.unresolved_refs.push(UnresolvedRef {
+            from_node_id: caller.to_string(),
+            reference_name: encode_method_reference(&receiver, &spelling),
+            reference_kind: EdgeKind::Uses,
+            line: node.start_position().row as u32,
+            column: node.start_position().column as u32,
+            file_path: state.file_path.clone(),
+        });
     }
 
     /// Extract the method name from a `method_invocation` node.

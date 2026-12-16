@@ -286,6 +286,8 @@ impl FromStr for NodeKind {
 pub enum EdgeKind {
     Contains,
     Calls,
+    /// A call executed when a deferred body such as a lambda is invoked.
+    DeferredCalls,
     Uses,
     Implements,
     TypeOf,
@@ -312,6 +314,7 @@ impl EdgeKind {
         match self {
             EdgeKind::Contains => "contains",
             EdgeKind::Calls => "calls",
+            EdgeKind::DeferredCalls => "deferred_calls",
             EdgeKind::Uses => "uses",
             EdgeKind::Implements => "implements",
             EdgeKind::TypeOf => "type_of",
@@ -335,6 +338,7 @@ impl FromStr for EdgeKind {
         match s {
             "contains" => Ok(EdgeKind::Contains),
             "calls" => Ok(EdgeKind::Calls),
+            "deferred_calls" => Ok(EdgeKind::DeferredCalls),
             "uses" => Ok(EdgeKind::Uses),
             "implements" => Ok(EdgeKind::Implements),
             "type_of" => Ok(EdgeKind::TypeOf),

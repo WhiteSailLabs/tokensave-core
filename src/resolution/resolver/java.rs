@@ -9,8 +9,8 @@ use super::{
     Node, NodeKind, ReferenceResolver, ResolvedBy, ResolvedRef, UnresolvedRef, Visibility,
 };
 use crate::extraction::java_calls::{
-    field_declaration, has_modifier, parse_declaration, spelling, type_name, with_dimensions,
-    FieldDeclaration, Invocation, Receiver,
+    decode_method_reference, field_declaration, has_modifier, parse_declaration, spelling,
+    type_name, with_dimensions, FieldDeclaration, Invocation, Receiver,
 };
 
 #[derive(Default)]
@@ -26,6 +26,23 @@ pub(super) struct JavaIndex<'a> {
 struct Hierarchy {
     superclass: Option<String>,
     interfaces: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum MethodReceiver {
+    Any,
+    Static,
+    Instance,
+}
+
+impl From<bool> for MethodReceiver {
+    fn from(static_only: bool) -> Self {
+        if static_only {
+            Self::Static
+        } else {
+            Self::Any
+        }
+    }
 }
 
 struct Method {
@@ -245,7 +262,13 @@ impl<'a> ReferenceResolver<'a> {
                     resolved.original = reference.clone();
                     return Some(resolved);
                 };
-                self.java_method_target(scope, owner, name, Some(&call.arguments), false)?
+                self.java_method_target(
+                    scope,
+                    owner,
+                    name,
+                    Some(&call.arguments),
+                    MethodReceiver::Any,
+                )?
             } else {
                 self.java_invocation_target(owner, name, &call)?
             }
@@ -268,7 +291,7 @@ impl<'a> ReferenceResolver<'a> {
                     (ty, None) => (self.java_type(owner, ty)?, true),
                 }
             };
-            self.java_method_target(start, owner, name, None, static_only)?
+            self.java_method_target(start, owner, name, None, static_only.into())?
         };
         Some(ResolvedRef {
             original: reference.clone(),
@@ -290,6 +313,58 @@ impl<'a> ReferenceResolver<'a> {
             owner = self.java_enclosing_type(owner)?;
         }
         None
+    }
+
+    pub(super) fn resolve_java_method_reference(
+        &self,
+        reference: &UnresolvedRef,
+    ) -> Option<ResolvedRef> {
+        let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
+        let owner = self.java_call_owner(caller)?;
+        let receiver = decode_method_reference(&reference.reference_name)?;
+        let (start, _) = self.java_receiver_type(owner, &receiver)?;
+        let name = simple_ref_name(&reference.reference_name);
+        let target = if spelling(&reference.reference_name).ends_with("::new") {
+            self.java_constructor_reference(start)?
+        } else {
+            // A type qualifier can denote an unbound instance method or a
+            // static method. A value qualifier binds an instance instead.
+            let mode = match receiver {
+                Receiver::Type(_)
+                | Receiver::Local {
+                    static_only: true, ..
+                } => MethodReceiver::Any,
+                _ => MethodReceiver::Instance,
+            };
+            // No functional-interface argument evidence is available here.
+            self.java_method_target(start, owner, name, None, mode)?
+        };
+        Some(ResolvedRef {
+            original: reference.clone(),
+            target_node_id: target.id.clone(),
+            confidence: 0.95,
+            resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
+        })
+    }
+
+    fn java_constructor_reference(&self, owner: &'a Node) -> Option<&'a Node> {
+        if !matches!(owner.kind, NodeKind::Class | NodeKind::InnerClass) {
+            return None;
+        }
+        let mut constructors = self
+            .name_cache
+            .get(owner.name.as_str())?
+            .iter()
+            .copied()
+            .filter(|node| {
+                node.kind == NodeKind::Constructor
+                    && node.parent_id.as_deref() == Some(owner.id.as_str())
+            });
+        match (constructors.next(), constructors.next()) {
+            (None, None) => Some(owner),
+            (Some(constructor), None) => Some(constructor),
+            _ => None,
+        }
     }
 
     /// Resolve calls to a Kotlin or Scala receiver visible in the Java file.
@@ -661,7 +736,18 @@ impl<'a> ReferenceResolver<'a> {
         name: &str,
         call: &Invocation,
     ) -> Option<&'a Node> {
-        let (start, static_only) = match &call.receiver {
+        let (start, static_only) = self.java_receiver_type(owner, &call.receiver)?;
+        self.java_method_target(
+            start,
+            owner,
+            name,
+            Some(&call.arguments),
+            static_only.into(),
+        )
+    }
+
+    fn java_receiver_type(&self, owner: &'a Node, receiver: &Receiver) -> Option<(&'a Node, bool)> {
+        let result = match receiver {
             Receiver::Unknown => return None,
             Receiver::Enclosing => (owner, false),
             Receiver::Super(qualifier) => (
@@ -712,7 +798,7 @@ impl<'a> ReferenceResolver<'a> {
                 (self.java_type(target, returns)?, false)
             }
         };
-        self.java_method_target(start, owner, name, Some(&call.arguments), static_only)
+        Some(result)
     }
 
     fn java_method_target(
@@ -721,7 +807,7 @@ impl<'a> ReferenceResolver<'a> {
         caller: &'a Node,
         name: &str,
         arguments: Option<&[Option<String>]>,
-        static_only: bool,
+        receiver: MethodReceiver,
     ) -> Option<&'a Node> {
         let named = self.name_cache.get(name)?;
         let arguments = arguments.map(|args| {
@@ -754,7 +840,8 @@ impl<'a> ReferenceResolver<'a> {
                 let Some(method) = self.java_method(node) else {
                     continue;
                 };
-                if (static_only && !method.is_static)
+                if (matches!(receiver, MethodReceiver::Static) && !method.is_static)
+                    || (matches!(receiver, MethodReceiver::Instance) && method.is_static)
                     || (method.is_private && self.java_top_level(owner).id != caller_top)
                     || (node.visibility == Visibility::Private
                         && owner.kind != NodeKind::Interface
@@ -780,7 +867,7 @@ impl<'a> ReferenceResolver<'a> {
                 }
             }
             signatures.extend(declared_here);
-            if !static_only {
+            if !matches!(receiver, MethodReceiver::Static) {
                 interfaces.extend(
                     self.java
                         .hierarchy(owner)?

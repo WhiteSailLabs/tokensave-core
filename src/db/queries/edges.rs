@@ -1107,7 +1107,7 @@ impl Database {
     /// via cross-file edges). `fan_in` mode counts how many files depend on each
     /// file; `fan_out` counts how many files each file depends on.
     ///
-    /// Only `calls`, `uses`, `implements`, and `extends` edges are considered.
+    /// Only invocation, use, and inheritance edges are considered.
     pub async fn get_file_coupling(
         &self,
         fan_in: bool,
@@ -1134,7 +1134,7 @@ impl Database {
              FROM edges e
              JOIN nodes n_src ON e.source = n_src.id
              JOIN nodes n_tgt ON e.target = n_tgt.id
-             WHERE e.kind IN ('calls', 'uses', 'implements', 'extends')
+             WHERE e.kind IN ('calls', 'deferred_calls', 'uses', 'implements', 'extends')
                AND n_src.file_path != n_tgt.file_path
                {path_filter}
              GROUP BY {group_alias}.file_path
