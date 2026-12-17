@@ -230,12 +230,6 @@ Legenda livelli: **L1** unit (`edges.rs`), **L2** piano SQL, **L3** integrazione
 ---
 
 ## 6. Riproducibilità delle prove di questo documento
-Script in `planlab/` (consegnati a parte):
-- `c/eqp.c`: stampa `EXPLAIN QUERY PLAN` con SQLite 3.47.0 di libsql.
-- `c/bench.c`: tempi delle varianti set-based.
-- `c/old.c`: tempi della vecchia DELETE per riferimento.
-- `gen.py`: genera i dataset pairs/skewed.
-- `run.py`: confronta le varianti.
-
-Compilazione: `gcc -O1 -I<libsql-ffi>/bundled/src -DSQLITE_THREADSAFE=0 x.c <…>/sqlite3.c -lm -ldl -lpthread`.
-Limiti: schema ridotto alle colonne rilevanti, dati sintetici, solo SQLite senza il layer async di libsql. I valori assoluti vanno confermati con L5 dentro il crate.
+Il benchmark in [`planbench/`](planbench/README.md) riproduce le misure e
+stampa i piani delle query. Usa dati sintetici e misura solo SQLite. I valori
+assoluti vanno confermati con L5 dentro il crate.

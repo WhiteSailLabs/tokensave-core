@@ -1,8 +1,7 @@
 # planbench
 
 Query-plan benchmark for set-based invalidation of resolver-written edges
-(tokensave-core #78, PR #89). It replaces the Python and C scripts in
-`../planlab/`, which are kept only for reference.
+(tokensave-core #78, PR #89).
 
 ```sh
 cargo run --release              # full run
@@ -37,19 +36,11 @@ completed left different edges.
 - **Check:** every variant that completes must leave the same edges, compared
   by count, sum of ids and sum of squared ids.
 
-## Why it is fast
+## How it runs
 
-| Before (`planlab`) | Now |
-|---|---|
-| Pathological queries ran to completion, 3 times (10 s × 3) | A progress handler stops a run at the cap (`> cap ⏱`). Fast runs take the median of 3, slow runs are measured once. |
-| Data inserted row by row from Python, written to disk | Generated inside SQLite with recursive CTEs, in memory, once per shape. Each cell is a backup-API copy. |
-| One process per query, JSON passed through files | One process. Keys are bound as parameters. |
-| Sequential | Shapes run in parallel, one thread per shape. |
-| Harness compiled without STAT4, `plan.py` on the system SQLite | Same SQLite build and flags as the product. |
-
-The broad graph uses 40k edges, not 120k. Plan pathologies scale with nodes
-per name and edges per caller, not with the number of keys, so the ratios
-are unchanged at a third of the cost.
+Fixtures are generated in SQLite in memory. Each test case gets a copy via
+the backup API. Shapes run in parallel, and a progress handler caps slow
+queries. Fast runs report the median of three trials.
 
 Reference times (full run / `--quick`):
 
@@ -58,8 +49,6 @@ Reference times (full run / `--quick`):
 | Apple Silicon Mac, native macOS, 4 threads | 28.1 s | 6.8 s |
 | Apple Silicon Mac, arm64 Linux VM, Rust 1.91.1, 4 threads | 27.9 s | 6.7 s |
 | x86_64 cloud VM, 2 threads | 59.5 s | 15 s |
-
-Before, the same measurements took 10–15 minutes.
 
 Requires Rust 1.91 or later and a C compiler. `last-run.md` holds the latest
 full report.
