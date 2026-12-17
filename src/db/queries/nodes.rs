@@ -1094,6 +1094,7 @@ impl Database {
     /// function's up to its body), so the column is bounded for these rows.
     /// C# type declarations, methods, fields and properties keep theirs for
     /// the same reason (#642): base lists, return types and member types.
+    /// VB.NET type headers retain the Partial modifier for reopening ties.
     /// Swift types, extensions and callables keep theirs too: the resolver
     /// walks inheritance clauses and matches call-site argument labels against
     /// parameter lists. The Swift extractor caps them at
@@ -1115,6 +1116,8 @@ impl Database {
                          WHEN file_path LIKE '%.cs'
                               AND kind IN ('class', 'inner_class', 'struct', 'interface', 'record',
                                            'function', 'method', 'field', 'csharp_property')
+                         THEN signature
+                         WHEN file_path LIKE '%.vb' AND kind IN ('class', 'struct', 'interface')
                          THEN signature
                          WHEN file_path LIKE '%.swift'
                               AND kind IN ('class', 'struct', 'enum', 'interface', 'extension',
@@ -1142,6 +1145,26 @@ impl Database {
             "get_all_nodes_for_resolution",
         )
         .await
+    }
+
+    /// Whether the indexed rows of `file_path` declare an Objective-C class
+    /// part (`@interface` or `@implementation`). A `.h` header is C, C++ or
+    /// Objective-C; only an Objective-C one can change the reopening table.
+    pub(crate) async fn file_declares_objc_parts(&self, file_path: &str) -> Result<bool> {
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT 1 FROM nodes WHERE file_path = ?1 AND kind IN ('class', 'impl')
+                   AND (signature LIKE '@interface%' OR signature LIKE '@implementation%')
+                 LIMIT 1",
+                params![file_path],
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query Objective-C parts: {e}"),
+                operation: "file_declares_objc_parts".to_string(),
+            })?;
+        Ok(matches!(rows.next().await, Ok(Some(_))))
     }
 
     /// The identifying fields of a file's nodes, for the incremental-resolution

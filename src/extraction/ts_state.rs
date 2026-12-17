@@ -130,6 +130,11 @@ pub(crate) struct ExtractionState {
     /// extractors leave it `false`.
     #[cfg(feature = "lang-ruby")]
     pub(crate) in_concern_self_retargeting_block: bool,
+    /// The type, with its position, that definitions currently being visited
+    /// extend from outside its body (Ruby `refine T do … end`, Clojure
+    /// `extend-type T`, Elixir `defimpl …, for: T`). Their nodes record a
+    /// `reopens` reference to it. `None` elsewhere.
+    pub(crate) extension_receiver: Option<(String, u32, u32)>,
 }
 
 /// Which Ruby singleton scope the traversal is currently inside. `class << expr`
@@ -184,6 +189,7 @@ impl ExtractionState {
             ruby_body_call_owner_id: None,
             #[cfg(feature = "lang-ruby")]
             in_concern_self_retargeting_block: false,
+            extension_receiver: None,
         }
     }
 
@@ -232,6 +238,52 @@ pub(crate) fn strip_type_arguments(name: &str) -> String {
         }
     }
     out
+}
+
+/// A named extension receiver, with generic arguments and nullability
+/// removed. Arrays and pointers have no corresponding declaration node.
+pub(crate) fn named_extension_receiver(text: &str) -> Option<String> {
+    let bare = strip_type_arguments(text);
+    let bare = bare.trim().trim_end_matches(['?', '!']).trim_end();
+    (!bare.is_empty() && !bare.contains(['[', ']', '*'])).then(|| bare.to_string())
+}
+
+/// The simple spelling for extractors that emit an unqualified receiver.
+pub(crate) fn extended_type_name(text: &str) -> String {
+    named_extension_receiver(text)
+        .and_then(|bare| {
+            bare.rsplit(['.', ':'])
+                .next()
+                .map(|name| name.trim_start_matches('@').to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// A `reopens` reference from `from_id` (an extension member or container)
+/// to the type named by `receiver_text`, positioned at `at`.
+///
+/// Returns `None` when the text names nothing, or names one of the
+/// declaration's own type parameters (`fun <T> T.x()`, `M<T>(this T x)`),
+/// which is no declared type.
+pub(crate) fn extension_ref(
+    from_id: &str,
+    receiver_text: &str,
+    type_params: &[String],
+    at: TsNode<'_>,
+    file_path: &str,
+) -> Option<crate::types::UnresolvedRef> {
+    let name = extended_type_name(receiver_text);
+    if name.is_empty() || type_params.contains(&name) {
+        return None;
+    }
+    Some(crate::types::UnresolvedRef {
+        from_node_id: from_id.to_string(),
+        reference_name: name,
+        reference_kind: crate::types::EdgeKind::Reopens,
+        line: at.start_position().row as u32,
+        column: at.start_position().column as u32,
+        file_path: file_path.to_string(),
+    })
 }
 
 /// Find the first direct child of a node with a given kind.

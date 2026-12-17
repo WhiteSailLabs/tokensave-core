@@ -45,6 +45,30 @@ fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, &s
 /// Allowed container node kinds for `get_god_classes` and `tokensave_god_class` filtering.
 const DEFAULT_GOD_CLASS_KINDS: &[&str] = &["class", "struct", "inner_class", "object", "record"];
 
+/// Member kinds counted as methods by `get_god_classes`, Go receiver
+/// methods and Pascal procedures included.
+const GOD_METHOD_KINDS: &str = "'method', 'singleton_method', 'abstract_method', 'constructor', \
+     'struct_method', 'procedure'";
+
+/// Whether a gathered member `m` counts as a method: a method kind, or a
+/// free-standing function that extends the type from outside its body
+/// (Kotlin `fun T.x()`, a C++ out-of-line definition, a Fortran type-bound
+/// procedure, a Lean `def T.x`). A `function` among a type's own children
+/// keeps its previous classification.
+const GOD_IS_METHOD: &str = "(m.kind IN ('method', 'singleton_method', 'abstract_method', \
+     'constructor', 'struct_method', 'procedure') \
+     OR (m.lvl > 0 AND m.kind IN ('function', 'arrow_function')))";
+
+/// Member kinds counted as fields by `get_god_classes`, properties included.
+const GOD_FIELD_KINDS: &str = "'field', 'val', 'var', 'property', 'csharp_property'";
+
+/// Kinds of a `reopens` source that is itself a member (an extension method
+/// or property, an out-of-line definition) rather than a container whose
+/// children are members.
+const GOD_MEMBER_KINDS: &str = "'method', 'singleton_method', 'abstract_method', 'constructor', \
+     'struct_method', 'procedure', 'function', 'arrow_function', \
+     'field', 'val', 'var', 'property', 'csharp_property', 'const'";
+
 /// Case-insensitive non-code file extensions excluded from `doc_coverage`
 /// public-symbol audits while leaving Markdown/doc nodes indexed in the graph.
 const DOC_COVERAGE_EXCLUDED_EXTENSIONS: &[&str] = &[
@@ -80,12 +104,17 @@ impl Database {
     }
 
     /// Link later declarations of one type to a stable representative: Ruby
-    /// classes and modules reopened anywhere, and the parts of a C# `partial`
-    /// class, struct, interface or record (#1310).
+    /// classes and modules reopened anywhere, the parts of a C# `partial`
+    /// class, struct, interface or record (#1310) and of a VB.NET `Partial`
+    /// type, Objective-C categories and `@implementation`s, and Perl packages
+    /// declared in more than one place.
     /// Keep declaration nodes separate so their source locations and members survive.
-    /// Recomputing the full relation after each Ruby or C# change also repairs links after deletions and moves.
-    /// Rust `impl` blocks also link to their type with `reopens` edges, but the
-    /// extractor records those as references, so they are kept here.
+    /// Recomputing the full relation after each change to one of those
+    /// languages also repairs links after deletions and moves; only the edges
+    /// this rebuild owns are deleted first.
+    /// Rust `impl` blocks, Swift / Dart extensions, extension methods and the
+    /// other out-of-body members also link to their type with `reopens`
+    /// edges, but the extractors record those as references, so they are kept.
     pub async fn rebuild_reopenings(&self) -> Result<()> {
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
@@ -101,8 +130,15 @@ impl Database {
         let result = async {
             self.conn()
                 .execute(
-                    "DELETE FROM edges WHERE kind = 'reopens'
-                       AND source NOT IN (SELECT id FROM nodes WHERE kind = 'impl')",
+                    "DELETE FROM edges WHERE kind = 'reopens' AND source IN (
+                         SELECT id FROM nodes WHERE
+                             (kind IN ('class', 'module')
+                              AND (file_path LIKE '%.rb' OR file_path LIKE '%.rake' OR file_path LIKE '%.erb' OR file_path LIKE '%.slim'))
+                          OR (kind IN ('class', 'struct', 'interface', 'record')
+                              AND (LOWER(file_path) LIKE '%.cs' OR LOWER(file_path) LIKE '%.vb'))
+                          OR (kind IN ('class', 'impl')
+                              AND (signature LIKE '@interface%' OR signature LIKE '@implementation%'))
+                          OR (kind = 'module' AND (file_path LIKE '%.pm' OR file_path LIKE '%.pl')))",
                     (),
                 )
                 .await?;
@@ -163,6 +199,96 @@ impl Database {
                          WINDOW declaration AS (
                              PARTITION BY kind, type_name
                              ORDER BY file_path, start_line, start_column, id
+                         )
+                     )
+                     WHERE declaration_number > 1",
+                    (),
+                )
+                .await?;
+            // VB.NET `Partial` types: unlike C#, only one part has to carry
+            // the modifier, so every same-named type of a group that has a
+            // partial part is linked, to its non-partial part when there is one.
+            self.conn()
+                .execute(
+                    "INSERT INTO edges (source, target, kind, line)
+                     SELECT id, canonical_id, 'reopens', start_line
+                     FROM (
+                         SELECT id, start_line, has_partial,
+                                FIRST_VALUE(id) OVER declaration AS canonical_id,
+                                ROW_NUMBER() OVER declaration AS declaration_number
+                         FROM (
+                             SELECT id, kind, file_path, start_line, start_column, is_partial, type_name,
+                                    MAX(is_partial) OVER (PARTITION BY kind, type_name) AS has_partial
+                             FROM (
+                                 SELECT id, kind, file_path, start_line, start_column,
+                                        LOWER(substr(qualified_name, length(file_path) + 3)) AS type_name,
+                                        CASE WHEN (' ' || LOWER(replace(replace(replace(signature, char(10), ' '), char(13), ' '), char(9), ' ')) || ' ')
+                                                  LIKE '% partial %' THEN 1 ELSE 0 END AS is_partial
+                                 FROM nodes
+                                 WHERE kind IN ('class', 'struct', 'interface')
+                                   AND LOWER(file_path) LIKE '%.vb'
+                                   AND substr(qualified_name, 1, length(file_path) + 2) = file_path || '::'
+                             )
+                         )
+                         WINDOW declaration AS (
+                             PARTITION BY kind, type_name
+                             ORDER BY is_partial, file_path, start_line, start_column, id
+                         )
+                     )
+                     WHERE declaration_number > 1 AND has_partial = 1",
+                    (),
+                )
+                .await?;
+            // Objective-C: every `@interface` category or class extension and
+            // every `@implementation` of a class links to the class's main
+            // `@interface` (no category), or to its first part.
+            self.conn()
+                .execute(
+                    "INSERT INTO edges (source, target, kind, line)
+                     SELECT id, canonical_id, 'reopens', start_line
+                     FROM (
+                         SELECT id, start_line,
+                                FIRST_VALUE(id) OVER declaration AS canonical_id,
+                                ROW_NUMBER() OVER declaration AS declaration_number
+                         FROM (
+                             SELECT id, kind, name, file_path, start_line, start_column,
+                                    CASE WHEN kind = 'class' AND signature NOT LIKE '@interface%(%' THEN 0
+                                         WHEN kind = 'class' THEN 1 ELSE 2 END AS part_rank
+                             FROM nodes
+                             WHERE (kind = 'class' AND signature LIKE '@interface%')
+                                OR (kind = 'impl' AND signature LIKE '@implementation%')
+                         )
+                         WINDOW declaration AS (
+                             PARTITION BY name
+                             ORDER BY part_rank, file_path, start_line, start_column, id
+                         )
+                     )
+                     WHERE declaration_number > 1",
+                    (),
+                )
+                .await?;
+            // Perl packages declared again in another file (or later in the
+            // same one) link to the declaration in the file named after the
+            // package (`Foo::Bar` in `.../Foo/Bar.pm`), or to the first one.
+            self.conn()
+                .execute(
+                    "INSERT INTO edges (source, target, kind, line)
+                     SELECT id, canonical_id, 'reopens', start_line
+                     FROM (
+                         SELECT id, start_line,
+                                FIRST_VALUE(id) OVER declaration AS canonical_id,
+                                ROW_NUMBER() OVER declaration AS declaration_number
+                         FROM (
+                             SELECT id, name, file_path, start_line, start_column,
+                                    CASE WHEN file_path LIKE '%' || replace(name, '::', '/') || '.pm' THEN 0 ELSE 1 END AS home_rank
+                             FROM nodes
+                             WHERE kind = 'module'
+                               AND (file_path LIKE '%.pm' OR file_path LIKE '%.pl')
+                               AND name <> 'main'
+                         )
+                         WINDOW declaration AS (
+                             PARTITION BY name
+                             ORDER BY home_rank, file_path, start_line, start_column, id
                          )
                      )
                      WHERE declaration_number > 1",
@@ -1717,8 +1843,14 @@ impl Database {
 
         let path_filter = match path_prefix {
             Some(prefix) => {
-                let mut f = String::from("AND ");
-                push_path_prefix_filter(&mut f, "n.", prefix);
+                let mut f = String::from(
+                    "WHERE dp.owner IN (SELECT match_part.owner FROM decl_parts match_part
+                      JOIN nodes p ON p.id = match_part.part
+                      JOIN nodes owner ON owner.id = match_part.owner
+                      WHERE p.kind = owner.kind AND ",
+                );
+                push_path_prefix_filter(&mut f, "p.", prefix);
+                f.push(')');
                 f
             }
             None => String::new(),
@@ -1730,25 +1862,112 @@ impl Database {
             .join(", ");
         let limit_param_idx = selected_kinds.len() + 1;
         let having_clause = if exclude_data_structs {
-            "HAVING NOT (n.kind = 'struct' AND SUM(CASE WHEN c.kind IN ('method', 'singleton_method', 'abstract_method', 'constructor') THEN 1 ELSE 0 END) = 0)"
+            format!("HAVING NOT (n.kind = 'struct' AND SUM(CASE WHEN {GOD_IS_METHOD} THEN 1 ELSE 0 END) = 0)")
         } else {
-            ""
+            String::new()
         };
 
         // After v9, containment is `nodes.parent_id`, not Contains edges.
-        // Join each candidate container directly to its children via parent_id.
+        //
+        // A type's members are gathered by precedence level:
+        //   0  its own children;
+        //   1  children of declarations that add to it: a `reopens` source
+        //      that is a container (Swift / Dart `extension`, C# / VB.NET
+        //      `partial` part, Objective-C category, Ruby reopening, Scala
+        //      `implicit class`, Delphi class helper), and PHP traits or Ruby
+        //      mixins it uses (`implements` to a trait / module);
+        //   2  members that reopen it themselves (C# / VB.NET / Kotlin / Scala
+        //      extension methods, C++ out-of-line definitions, …);
+        //   3  children of implementation parts (Rust / Objective-C / ABAP
+        //      `impl`) and methods that name it as receiver (`receives`: Go,
+        //      Pascal).
+        // A member above level 0 is not counted when a lower level already
+        // has a member of the same name, so a declaration and its separate
+        // definition count once. A type that reopens another is reported
+        // only through the type it reopens, and an extension that resolved
+        // to one of its other parts still reaches it.
         let sql = format!(
-            "SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path,
+            "WITH RECURSIVE cand AS MATERIALIZED (
+                 SELECT n.id FROM nodes n
+                 WHERE (n.kind IN ({kind_placeholders})
+                    OR (n.kind = 'kotlin_object' AND 'object' IN ({kind_placeholders})))
+                   AND NOT EXISTS (SELECT 1 FROM edges r WHERE r.source = n.id AND r.kind = 'reopens')
+             ),
+             base_parts AS MATERIALIZED (
+                 SELECT id AS owner, id AS part, 0 AS lvl FROM cand
+                 UNION ALL
+                 SELECT e.target, e.source, CASE WHEN p.kind = 'impl' THEN 3 ELSE 1 END
+                 FROM edges e
+                 JOIN cand ON cand.id = e.target
+                 JOIN nodes p ON p.id = e.source
+                 WHERE e.kind = 'reopens' AND p.kind NOT IN ({GOD_MEMBER_KINDS})
+             ),
+             decl_parts AS MATERIALIZED (
+                 SELECT owner, part, lvl FROM base_parts
+                 UNION ALL
+                 SELECT bp.owner, e.source, CASE WHEN p.kind = 'impl' THEN 3 ELSE 1 END
+                 FROM base_parts bp
+                 JOIN edges e ON e.target = bp.part AND e.kind = 'reopens'
+                 JOIN nodes p ON p.id = e.source
+                 WHERE bp.lvl > 0 AND p.kind NOT IN ({GOD_MEMBER_KINDS})
+             ),
+             selected_parts AS MATERIALIZED (
+                 SELECT dp.owner, dp.part, dp.lvl
+                 FROM decl_parts dp
+                 {path_filter}
+             ),
+             php_traits(owner, part) AS (
+                 SELECT dp.owner, e.target
+                 FROM selected_parts dp
+                 JOIN edges e ON e.source = dp.part AND e.kind = 'implements'
+                 JOIN nodes t ON t.id = e.target
+                 WHERE t.kind = 'trait' AND LOWER(t.file_path) LIKE '%.php'
+                 UNION
+                 SELECT pt.owner, e.target
+                 FROM php_traits pt
+                 JOIN edges e ON e.source = pt.part AND e.kind = 'implements'
+                 JOIN nodes t ON t.id = e.target
+                 WHERE t.kind = 'trait' AND LOWER(t.file_path) LIKE '%.php'
+             ),
+             parts AS MATERIALIZED (
+                 SELECT owner, part, lvl FROM selected_parts
+                 UNION ALL
+                 SELECT owner, part, 1 FROM php_traits
+                 UNION ALL
+                 SELECT dp.owner, e.target, 1
+                 FROM selected_parts dp
+                 JOIN edges e ON e.source = dp.part AND e.kind = 'implements'
+                 JOIN nodes t ON t.id = e.target
+                 WHERE t.kind = 'module' AND (t.file_path LIKE '%.rb' OR t.file_path LIKE '%.rake')
+             ),
+             members AS MATERIALIZED (
+                 SELECT parts.owner AS owner, parts.lvl AS lvl, c.kind AS kind, c.name AS name
+                 FROM parts JOIN nodes c ON c.parent_id = parts.part
+                 WHERE c.kind NOT IN ('annotation_usage', 'decorator', 'use')
+                 UNION ALL
+                 SELECT parts.owner, 3, s.kind, s.name
+                 FROM parts
+                 JOIN edges e ON e.target = parts.part AND e.kind = 'receives'
+                 JOIN nodes s ON s.id = e.source AND s.kind IN ({GOD_METHOD_KINDS})
+                 UNION ALL
+                 SELECT dp.owner, 2, s.kind, s.name
+                 FROM selected_parts dp
+                 JOIN edges e ON e.target = dp.part AND e.kind = 'reopens'
+                 JOIN nodes s ON s.id = e.source AND s.kind IN ({GOD_MEMBER_KINDS})
+             )
+             SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path,
                     n.start_line, n.end_line, n.start_column, n.end_column,
                     n.docstring, n.signature, n.visibility, n.is_async, n.branches, n.loops, n.returns, n.max_nesting, n.unsafe_blocks, n.unchecked_calls, n.assertions, n.updated_at, n.attrs_start_line, n.parent_id, n.cognitive_complexity, n.distinct_operators, n.distinct_operands, n.total_operators, n.total_operands,
-                    SUM(CASE WHEN c.kind IN ('method', 'singleton_method', 'abstract_method', 'constructor') THEN 1 ELSE 0 END) AS methods,
-                    SUM(CASE WHEN c.kind IN ('field', 'val', 'var') THEN 1 ELSE 0 END) AS fields,
+                    SUM(CASE WHEN {GOD_IS_METHOD} THEN 1 ELSE 0 END) AS methods,
+                    SUM(CASE WHEN m.kind IN ({GOD_FIELD_KINDS}) THEN 1 ELSE 0 END) AS fields,
                     COUNT(*) AS total
-             FROM nodes n
-             JOIN nodes c ON c.parent_id = n.id
-             WHERE n.kind IN ({kind_placeholders})
-               AND c.kind NOT IN ('annotation_usage', 'decorator', 'use')
-               {path_filter}
+             FROM members m
+             JOIN nodes n ON n.id = m.owner
+             WHERE m.lvl = 0
+                OR NOT EXISTS (
+                    SELECT 1 FROM members d
+                    WHERE d.owner = m.owner AND d.lvl < m.lvl AND d.name = m.name
+                )
              GROUP BY n.id
              {having_clause}
              ORDER BY total DESC
