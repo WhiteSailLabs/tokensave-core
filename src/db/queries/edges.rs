@@ -2,12 +2,6 @@
 use super::*;
 use crate::profile::DbOp;
 
-/// Most invalidation keys bound to one DELETE in
-/// [`Database::delete_resolved_edges_for_refs`]. Keys travel as one JSON
-/// array parameter, so this bounds the statement's input size, not its
-/// parameter count.
-const INVALIDATION_KEYS_PER_STATEMENT: usize = 1_000;
-
 /// Deletes the resolver-written edges matching any key of a JSON array of
 /// `[source, line, kind, simple target name]` keys. The key set drives the
 /// lookup through `idx_edges_source_kind`, and edges with a null
@@ -2071,11 +2065,17 @@ impl Database {
     /// simple target name), and every resolver-written edge matching a key is
     /// removed, so same-line siblings and overloads that share a simple name
     /// are cleared together (#630). Duplicate keys are removed first, and the
-    /// rest are bound as JSON arrays of at most
-    /// [`INVALIDATION_KEYS_PER_STATEMENT`] keys, one DELETE per array, rather
-    /// than one DELETE per reference. One bound parameter per statement keeps
-    /// clear of SQLite's parameter limit. All statements of a call run in one
-    /// write transaction, so a failure leaves every edge in place.
+    /// rest are bound as one JSON array parameter of a single DELETE, rather
+    /// than one DELETE per reference. One bound parameter keeps clear of
+    /// SQLite's parameter limit, so callers bound the batch size instead
+    /// (`RESOLVE_BATCH` during resolution).
+    ///
+    /// A single statement is atomic on its own, so a failure leaves every
+    /// edge in place without an explicit transaction. That keeps this path
+    /// free of a `BEGIN` that could collide with another writer's
+    /// transaction on the shared connection (#563), stay open when the
+    /// future is dropped, or outlive a failed `COMMIT`. The write lock still
+    /// keeps the statement out of the locked write transactions.
     pub async fn delete_resolved_edges_for_refs(&self, refs: &[UnresolvedRef]) -> Result<()> {
         self.delete_resolved_edges_for_refs_counted(refs)
             .await
@@ -2092,60 +2092,23 @@ impl Database {
         if keys.is_empty() {
             return Ok(0);
         }
+        let json = serde_json::Value::Array(
+            keys.iter()
+                .map(|(source, line, kind, name)| serde_json::json!([source, line, kind, name]))
+                .collect(),
+        )
+        .to_string();
         let _write_guard = self.lock_writes().await;
-        let tx_span = super::super::profiled::transaction_span();
-        self.conn()
-            .execute("BEGIN", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to begin resolved edge invalidation: {e}"),
-                operation: "delete_resolved_edges_for_refs".to_string(),
-            })?;
-        let result = async {
-            let mut deleted = 0u64;
-            for chunk in keys.chunks(INVALIDATION_KEYS_PER_STATEMENT) {
-                let json = serde_json::Value::Array(
-                    chunk
-                        .iter()
-                        .map(|(source, line, kind, name)| {
-                            serde_json::json!([source, line, kind, name])
-                        })
-                        .collect(),
-                )
-                .to_string();
-                let changed = self
-                    .profiled_execute(
-                        DbOp::DeleteResolvedEdgesForRefs,
-                        DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
-                        params![json],
-                    )
-                    .await?;
-                deleted = deleted.saturating_add(changed);
-            }
-            Ok::<u64, libsql::Error>(deleted)
-        }
-        .await;
-        match result {
-            Ok(deleted) => self
-                .conn()
-                .execute("COMMIT", ())
-                .await
-                .map(|_| {
-                    tx_span.finish();
-                    deleted
-                })
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to commit resolved edge invalidation: {e}"),
-                    operation: "delete_resolved_edges_for_refs".to_string(),
-                }),
-            Err(e) => {
-                let _ = self.conn().execute("ROLLBACK", ()).await;
-                Err(TokenSaveError::Database {
-                    message: format!("failed to delete resolved edges: {e}"),
-                    operation: "delete_resolved_edges_for_refs".to_string(),
-                })
-            }
-        }
+        self.profiled_execute(
+            DbOp::DeleteResolvedEdgesForRefs,
+            DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
+            params![json],
+        )
+        .await
+        .map_err(|e| TokenSaveError::Database {
+            message: format!("failed to delete resolved edges: {e}"),
+            operation: "delete_resolved_edges_for_refs".to_string(),
+        })
     }
 
     /// Deletes the `calls` edges that call sites may have produced, each site
@@ -2372,17 +2335,17 @@ mod invalidation_tests {
         assert_eq!(edges(&db).await, before);
     }
 
-    /// Matches the per-reference DELETE this replaced, over more keys than
-    /// one statement binds, with duplicates spread across chunks.
+    /// Matches the per-reference DELETE this replaced, over a batch of keys
+    /// with duplicates, in one statement.
     #[tokio::test]
-    async fn chunked_deletion_matches_per_reference_deletion() {
+    async fn batched_deletion_matches_per_reference_deletion() {
         let (_dir, db) = temp_db().await;
         node(&db, "c", "caller").await;
         let targets = 7;
         for t in 0..targets {
             node(&db, &format!("t{t}"), &format!("f{}", t % 3)).await;
         }
-        let lines = u32::try_from(INVALIDATION_KEYS_PER_STATEMENT).unwrap() + 250;
+        let lines = 1_250;
         let exact = Some(ResolvedBy::ExactMatch.code());
         for line in 0..lines {
             let by = if line % 5 == 0 { None } else { exact };
@@ -2414,21 +2377,18 @@ mod invalidation_tests {
         profile::set_mode(Mode::Off);
 
         assert_eq!(edges(&db).await, expected);
-        let distinct = invalidation_keys(&refs).len();
-        let statements = distinct.div_ceil(INVALIDATION_KEYS_PER_STATEMENT);
-        assert!(statements >= 1 && statements < refs.len());
         let series = snap
             .get(DbOp::DeleteResolvedEdgesForRefs.name())
             .cloned()
             .unwrap_or_default();
         // Other tests may record concurrently under the same op.
-        assert!(series.count >= u64::try_from(statements).unwrap());
+        assert!(series.count >= 1);
     }
 
-    /// A failure in a later chunk restores the edges an earlier chunk of the
-    /// same call already deleted.
+    /// A failure on a later key restores the edges the same statement had
+    /// already deleted for earlier keys.
     #[tokio::test]
-    async fn a_failed_chunk_rolls_back_the_whole_call() {
+    async fn a_failure_part_way_rolls_back_the_whole_call() {
         let (_dir, db) = fixture().await;
         let exact = Some(ResolvedBy::ExactMatch.code());
         edge(&db, "c", "stop", "calls", 5_000, exact).await;
@@ -2441,13 +2401,11 @@ mod invalidation_tests {
             )
             .await
             .unwrap();
-        // Keys sort by line: `run` at line 3 lands in the first chunk, the
-        // fillers push `stop` at line 5000 into the second.
+        // Keys sort by line: `run` at line 3 comes before `stop` at line
+        // 5000, past a thousand fillers.
         let mut refs = vec![reference("c", "run", EdgeKind::Calls, 3, 1)];
-        let fillers = u32::try_from(INVALIDATION_KEYS_PER_STATEMENT).unwrap();
-        refs.extend((10..10 + fillers).map(|line| reference("c", "zzz", EdgeKind::Calls, line, 0)));
+        refs.extend((10..1_010).map(|line| reference("c", "zzz", EdgeKind::Calls, line, 0)));
         refs.push(reference("c", "stop", EdgeKind::Calls, 5_000, 0));
-        assert!(invalidation_keys(&refs).len() > INVALIDATION_KEYS_PER_STATEMENT);
 
         let error = db.delete_resolved_edges_for_refs(&refs).await.unwrap_err();
         assert!(error.to_string().contains("injected failure"), "{error}");
@@ -2463,5 +2421,21 @@ mod invalidation_tests {
         assert!(!after.contains(&row("c", "run1", "calls", 3)));
         assert!(!after.contains(&row("c", "stop", "calls", 5_000)));
         assert!(after.contains(&row("c", "stop", "calls", 3)));
+    }
+
+    /// The call opens no transaction of its own, so it cannot collide with
+    /// one another writer already has open on the shared connection (#563):
+    /// it runs inside that transaction and follows its outcome.
+    #[tokio::test]
+    async fn runs_inside_an_open_transaction_without_beginning_one() {
+        let (_dir, db) = fixture().await;
+        let before = edges(&db).await;
+        db.conn().execute("BEGIN", ()).await.unwrap();
+        db.delete_resolved_edges_for_refs(&[reference("c", "run", EdgeKind::Calls, 3, 1)])
+            .await
+            .unwrap();
+        assert!(!edges(&db).await.contains(&row("c", "run1", "calls", 3)));
+        db.conn().execute("ROLLBACK", ()).await.unwrap();
+        assert_eq!(edges(&db).await, before);
     }
 }
