@@ -3,19 +3,22 @@ use super::*;
 use crate::profile::DbOp;
 
 /// Deletes the resolver-written edges matching any key of a JSON array of
-/// `[source, line, kind, simple target name]` keys. The key set drives the
-/// lookup through `idx_edges_source_kind`, and edges with a null
-/// `resolved_by` (extractor-written or legacy rows) are never touched.
+/// `[source, line, kind, simple target name]` keys. `CROSS JOIN` fixes the
+/// lookup order: key, target name (`idx_nodes_name`), then matching edge
+/// (`idx_edges_unique`). This keeps each probe selective without `ANALYZE`
+/// statistics, even for callers with many outgoing edges. The line predicate
+/// matches the index expression. Its -1 sentinel cannot match a reference's
+/// unsigned line number.
 const DELETE_RESOLVED_EDGES_FOR_KEYS_SQL: &str = "DELETE FROM edges WHERE id IN (
     SELECT e.id
     FROM json_each(?1) AS k
-    JOIN edges AS e
+    CROSS JOIN nodes AS n
+      ON n.name = json_extract(k.value, '$[3]')
+    CROSS JOIN edges AS e
       ON e.source = json_extract(k.value, '$[0]')
+     AND e.target = n.id
      AND e.kind = json_extract(k.value, '$[2]')
-     AND e.line = json_extract(k.value, '$[1]')
-    JOIN nodes AS n
-      ON n.id = e.target
-     AND n.name = json_extract(k.value, '$[3]')
+     AND COALESCE(e.line, -1) = json_extract(k.value, '$[1]')
     WHERE e.resolved_by IS NOT NULL
 )";
 
@@ -2057,7 +2060,7 @@ impl Database {
         Ok(())
     }
 
-    /// Removes prior resolver answers for a bounded batch before re-resolution.
+    /// Removes prior resolver answers for a batch before re-resolution.
     /// Null provenance also covers legacy rows, which cannot safely be distinguished
     /// from extractor-written edges and must be preserved.
     ///
@@ -2065,10 +2068,12 @@ impl Database {
     /// simple target name), and every resolver-written edge matching a key is
     /// removed, so same-line siblings and overloads that share a simple name
     /// are cleared together (#630). Duplicate keys are removed first, and the
-    /// rest are bound as one JSON array parameter of a single DELETE, rather
-    /// than one DELETE per reference. One bound parameter keeps clear of
-    /// SQLite's parameter limit, so callers bound the batch size instead
-    /// (`RESOLVE_BATCH` during resolution).
+    /// rest are bound as one JSON array parameter of a single DELETE, so
+    /// the binding count is independent of the number of keys. The number
+    /// of keys is bounded by the number of references passed in.
+    /// `RESOLVE_BATCH` caps the initial fetch at 25,000 references, but an
+    /// incremental pass also includes stored references at each selected
+    /// (caller, line) site, which can bring the key count above 25,000.
     ///
     /// A single statement is atomic on its own, so a failure leaves every
     /// edge in place without an explicit transaction. That keeps this path
@@ -2092,12 +2097,10 @@ impl Database {
         if keys.is_empty() {
             return Ok(0);
         }
-        let json = serde_json::Value::Array(
-            keys.iter()
-                .map(|(source, line, kind, name)| serde_json::json!([source, line, kind, name]))
-                .collect(),
-        )
-        .to_string();
+        let json = serde_json::to_string(&keys).map_err(|e| TokenSaveError::Database {
+            message: format!("failed to serialize edge invalidation keys: {e}"),
+            operation: "delete_resolved_edges_for_refs".to_string(),
+        })?;
         let _write_guard = self.lock_writes().await;
         self.profiled_execute(
             DbOp::DeleteResolvedEdgesForRefs,
@@ -2333,6 +2336,51 @@ mod invalidation_tests {
         .await
         .unwrap();
         assert_eq!(edges(&db).await, before);
+    }
+
+    #[tokio::test]
+    async fn high_fanout_invalidation_uses_selective_probes_without_statistics() {
+        let (_dir, db) = temp_db().await;
+        node(&db, "c", "caller").await;
+        let exact = Some(ResolvedBy::ExactMatch.code());
+        let mut refs = Vec::new();
+        for line in 1..=5_000 {
+            let target = format!("target_{line}");
+            node(&db, &target, &target).await;
+            edge(&db, "c", &target, "calls", line, exact).await;
+            refs.push(reference("c", &target, EdgeKind::Calls, line, 0));
+        }
+
+        let json = serde_json::to_string(&invalidation_keys(&refs)).unwrap();
+        let mut rows = db
+            .conn()
+            .query(
+                &format!("EXPLAIN QUERY PLAN {DELETE_RESOLVED_EDGES_FOR_KEYS_SQL}"),
+                params![json],
+            )
+            .await
+            .unwrap();
+        let mut plan = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            plan.push(row.get::<String>(3).unwrap());
+        }
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_nodes_name (name=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step
+                .contains("idx_edges_unique (source=? AND target=? AND kind=? AND <expr>=?)")),
+            "{plan:?}"
+        );
+
+        let deleted = db
+            .delete_resolved_edges_for_refs_counted(&refs)
+            .await
+            .unwrap();
+        assert_eq!(deleted, refs.len() as u64);
+        assert!(edges(&db).await.is_empty());
     }
 
     /// Matches the per-reference DELETE this replaced, over a batch of keys
