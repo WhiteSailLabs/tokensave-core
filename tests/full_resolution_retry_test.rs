@@ -103,6 +103,7 @@ async fn retry_publishes_resolution_without_another_source_edit() {
         .await
         .expect("restore writes");
 
+    std::env::remove_var("TOKENSAVE_FULL_RESOLVE");
     ts.sync().await.expect("retry on the same handle");
 
     let clean_dir = tempfile::tempdir().expect("temporary clean project");

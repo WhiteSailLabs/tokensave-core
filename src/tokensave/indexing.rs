@@ -5,6 +5,7 @@ use crate::debug_log::{event, Level};
 use crate::profile::{IndexPhase, ResolvePhase, SyncPhase};
 
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
+const RESOLUTION_PENDING_METADATA: &str = "resolution_pending";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
@@ -970,8 +971,8 @@ impl TokenSave {
 
         // 6. Sort by PK order + dedup edges
         all_nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        // Provenance last, so the duplicate `dedup_by` keeps is the one with
-        // the strongest `resolved_by` (#544).
+        // Keep the strongest resolution provenance and, if present, one
+        // direct copy so the edge upsert can record both contributions.
         all_edges.sort_unstable_by(|a, b| {
             (
                 &a.source,
@@ -988,14 +989,23 @@ impl TokenSave {
                     b.provenance_key(),
                 ))
         });
+        let mut overlapping_edges = 0;
         all_edges.dedup_by(|a, b| {
-            a.source == b.source && a.target == b.target && a.kind == b.kind && a.line == b.line
+            let same_edge = a.source == b.source
+                && a.target == b.target
+                && a.kind == b.kind
+                && a.line == b.line;
+            if same_edge && a.resolved_by.is_some() != b.resolved_by.is_some() {
+                overlapping_edges += 1;
+                return false;
+            }
+            same_edge
         });
         // Artifacts contribute a `files` row and nothing else — no nodes, no
         // edges, no body documents (#323).
         file_records.extend(self.artifact_file_records(&artifact_files)?);
         file_records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let total_edges = all_edges.len();
+        let total_edges = all_edges.len() - overlapping_edges;
 
         // 7. Bulk-insert via prepared statements (zero SQL re-parsing)
         let phase_start = Instant::now();
@@ -1086,6 +1096,9 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.db
+            .set_metadata(RESOLUTION_PENDING_METADATA, "0")
+            .await?;
         commit_span.finish();
         if let Some(elapsed_us) = run_span.end(true) {
             crate::profile::record_run(true, total, elapsed_us, total_nodes + total_edges);
@@ -1175,6 +1188,14 @@ impl TokenSave {
     pub async fn sync_if_stale(&self, stale_files: &[String]) -> Result<bool> {
         if self.dispatch_changed().await? {
             self.sync().await?;
+            return Ok(false);
+        }
+        if self.resolution_pending().await? {
+            let Ok(lock) = try_acquire_sync_lock(&self.project_root) else {
+                return Ok(true);
+            };
+            self.sync_with_lock(lock, |_, _, _| {}, |_| {}, false)
+                .await?;
             return Ok(false);
         }
         if stale_files.is_empty() {
@@ -1438,6 +1459,17 @@ impl TokenSave {
         Ok(())
     }
 
+    /// File hashes can be committed before reference resolution publishes.
+    /// A retry must resolve those references even when every hash is current.
+    async fn resolution_pending(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .get_metadata(RESOLUTION_PENDING_METADATA)
+            .await?
+            .as_deref()
+            == Some("1"))
+    }
+
     /// Re-propagate build-variant call edges without a whole-graph load (#481).
     ///
     /// The old shape loaded every `annotates` and `calls` edge — and did it
@@ -1488,14 +1520,14 @@ impl TokenSave {
         stale_files: &[String],
         policy: SyncLockWaitPolicy,
     ) -> Result<RefreshOutcome> {
-        if self.dispatch_changed().await? {
+        if self.dispatch_changed().await? || self.resolution_pending().await? {
             return match acquire_sync_lock_bounded(&self.project_root, policy).await? {
                 SyncLockWait::TimedOut { holder_pid } => {
                     Ok(RefreshOutcome::LockTimedOut { holder_pid })
                 }
                 SyncLockWait::Acquired { guard, .. } => {
-                    // A peer may have applied the new dispatch while we waited.
-                    if !self.dispatch_changed().await? {
+                    // A peer may have refreshed the index while we waited.
+                    if !self.dispatch_changed().await? && !self.resolution_pending().await? {
                         return Ok(RefreshOutcome::PeerRefreshed);
                     }
                     self.sync_with_lock(guard, |_, _, _| {}, |_| {}, true)
@@ -1566,6 +1598,7 @@ impl TokenSave {
         use crate::sync as sync_mod;
 
         self.ensure_current_checkout()?;
+        let retry_resolution = self.resolution_pending().await?;
         // This path mutates the graph like a full sync, so it gets the same
         // crash contract: the sentinel is cleared only on the single success
         // exit below, and an interrupted pass is recovered on the next open
@@ -1581,6 +1614,12 @@ impl TokenSave {
         // in case a future internal caller skips the wrappers. The DB's
         // canonical form is forward-slash (#87).
         let file_paths = normalize_rel_paths(file_paths);
+        let mark_resolution_pending = !file_paths.is_empty() || retry_resolution;
+        if mark_resolution_pending && !retry_resolution {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "1")
+                .await?;
+        }
         let mut ruby_changed = file_paths.iter().any(|path| is_ruby_source(path));
         let mut reopening_changed = file_paths.iter().any(|path| is_reopening_source(path));
         // A header changes the reopening table when it declared Objective-C
@@ -1695,6 +1734,7 @@ impl TokenSave {
         // Phase 1: insert all nodes (and metadata) so cross-file edges
         // can reference them. Edges are queued for phase 2 (#58).
         let mut queued_edges: Vec<Edge> = Vec::new();
+        let mut file_records = Vec::new();
         let mut body_documents = Vec::new();
         // Which files and names this sync touched, so resolution can skip the
         // references it provably cannot have changed (#484). The deleted half
@@ -1724,7 +1764,7 @@ impl TokenSave {
                     .await?;
             }
 
-            let file_record = FileRecord {
+            file_records.push(FileRecord {
                 path: file_path,
                 content_hash: hash,
                 size,
@@ -1732,8 +1772,7 @@ impl TokenSave {
                 indexed_at: current_timestamp(),
                 node_count: result.nodes.len() as u32,
                 kind: FileKind::Code,
-            };
-            self.db.upsert_file(&file_record).await?;
+            });
         }
         self.db
             .insert_executable_body_documents(&body_documents)
@@ -1745,11 +1784,15 @@ impl TokenSave {
         if !queued_edges.is_empty() {
             self.db.insert_edges(&queued_edges).await?;
         }
+        // A retry can trust the hash only after the extracted graph is written.
+        for record in &file_records {
+            self.db.upsert_file(record).await?;
+        }
 
         crate::cancel::check_partial("sync")?;
 
         // Resolve references for any new/changed unresolved refs
-        if !file_paths.is_empty() || touched.name_count() > 0 {
+        if retry_resolution || !file_paths.is_empty() || touched.name_count() > 0 {
             // #253: `from_nodes` borrows rather than clones. #306: the load
             // drops `docstring` and `signature`, which resolution never
             // reads and which are unbounded TEXT — a const's whole
@@ -1767,7 +1810,7 @@ impl TokenSave {
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
             // references this sync could have changed (#484).
-            let incremental = incremental_resolution_enabled();
+            let incremental = !retry_resolution && incremental_resolution_enabled();
             let resolution = self
                 .resolve_all_streamed(&resolver, &touched, incremental)
                 .await?;
@@ -1778,10 +1821,11 @@ impl TokenSave {
             }
         }
 
-        if ruby_changed || reopening_changed {
+        if retry_resolution || ruby_changed || reopening_changed {
             self.db.rebuild_reopenings().await?;
         }
-        self.rebuild_rails_routes_best_effort(ruby_changed).await;
+        self.rebuild_rails_routes_best_effort(retry_resolution || ruby_changed)
+            .await;
         self.db.rebuild_trait_dispatch_callers().await?;
         self.db
             .set_metadata("last_sync_at", &current_timestamp().to_string())
@@ -1794,6 +1838,11 @@ impl TokenSave {
             )
             .await?;
 
+        if mark_resolution_pending {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "0")
+                .await?;
+        }
         clear_dirty_sentinel(&self.project_root, &self.dirty_database_name());
         crate::memstats::record("sync:done");
         Ok(())
@@ -1902,6 +1951,7 @@ impl TokenSave {
         self.ensure_current_checkout()?;
         self.validate_manifest()?;
         let dispatch_revision = self.dispatch_revision();
+        let retry_resolution = self.resolution_pending().await?;
         write_dirty_sentinel(&self.project_root, &self.dirty_database_name());
         let start = Instant::now();
         // Profiling (#754): see `index_all_with_progress_verbose`.
@@ -2220,6 +2270,14 @@ impl TokenSave {
             reopening_changed |= self.db.file_declares_objc_parts(path).await?;
         }
 
+        let mark_resolution_pending =
+            !removed.is_empty() || !stale.is_empty() || !new_files.is_empty() || retry_resolution;
+        if mark_resolution_pending && !retry_resolution {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "1")
+                .await?;
+        }
+
         // Remove deleted files
         for path in &removed {
             on_progress(0, 0, &format!("removing {path}"));
@@ -2290,6 +2348,7 @@ impl TokenSave {
         let mut total_nodes = 0usize;
         let mut total_edges = 0usize;
         let mut queued_edges: Vec<Edge> = Vec::new();
+        let mut file_records = Vec::with_capacity(total);
         let mut body_documents = Vec::new();
         for (idx, (file_path, result, hash, size, mtime)) in
             sync_extractions.into_iter().enumerate()
@@ -2328,7 +2387,7 @@ impl TokenSave {
                     .await?;
             }
 
-            let file_record = FileRecord {
+            file_records.push(FileRecord {
                 path: file_path,
                 content_hash: hash,
                 size,
@@ -2336,8 +2395,7 @@ impl TokenSave {
                 indexed_at: current_timestamp(),
                 node_count: result.nodes.len() as u32,
                 kind: FileKind::Code,
-            };
-            self.db.upsert_file(&file_record).await?;
+            });
         }
         self.db
             .insert_executable_body_documents(&body_documents)
@@ -2346,6 +2404,9 @@ impl TokenSave {
         // Phase 2: insert all queued edges now that every node is present.
         if !queued_edges.is_empty() {
             self.db.insert_edges(&queued_edges).await?;
+        }
+        for record in &file_records {
+            self.db.upsert_file(record).await?;
         }
         extract_span.finish();
 
@@ -2363,7 +2424,7 @@ impl TokenSave {
         // This must run after all files are indexed so cross-file references
         // can find their targets. A deletion alone can also remove an
         // ambiguity and make a reference in an unchanged file resolvable.
-        if !to_index.is_empty() || touched.name_count() > 0 {
+        if retry_resolution || !to_index.is_empty() || touched.name_count() > 0 {
             on_progress(0, 0, "resolving references");
             let phase_start = Instant::now();
             let resolve_span = crate::profile::span(SyncPhase::Resolve);
@@ -2374,7 +2435,7 @@ impl TokenSave {
             // belonged to the reference load (#409).
             let pending_refs = self.db.count_unresolved_refs().await?;
             let mut attempted_refs = 0usize;
-            let incremental = incremental_resolution_enabled();
+            let incremental = !retry_resolution && incremental_resolution_enabled();
             if pending_refs > 0 || !incremental {
                 let mut pass_span = crate::profile::span(if incremental {
                     ResolvePhase::PassIncremental
@@ -2421,14 +2482,15 @@ impl TokenSave {
         }
 
         let edge_span = crate::profile::span(SyncPhase::EdgeBuild);
-        if ruby_changed || reopening_changed {
+        if retry_resolution || ruby_changed || reopening_changed {
             self.db.rebuild_reopenings().await?;
         }
         self.rebuild_rails_routes_best_effort(
-            removed
-                .iter()
-                .chain(to_index.iter())
-                .any(|path| is_ruby_source(path)),
+            retry_resolution
+                || removed
+                    .iter()
+                    .chain(to_index.iter())
+                    .any(|path| is_ruby_source(path)),
         )
         .await;
         self.db.rebuild_trait_dispatch_callers().await?;
@@ -2468,6 +2530,11 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        if mark_resolution_pending {
+            self.db
+                .set_metadata(RESOLUTION_PENDING_METADATA, "0")
+                .await?;
+        }
         commit_span.finish();
         if let Some(elapsed_us) = run_span.end(true) {
             crate::profile::record_run(
@@ -3448,6 +3515,7 @@ impl TokenSave {
     /// file's symbols with no callers, and a later `sync` saw the new hash and
     /// never brought them back (the cause #633 fixed for `tokensave_rename`).
     pub(crate) async fn reindex_file(&self, file_path: &str) -> Result<()> {
+        let _lock = try_acquire_sync_lock(&self.project_root)?;
         self.sync_single_files(&[file_path.to_string()]).await
     }
 

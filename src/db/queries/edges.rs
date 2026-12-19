@@ -8,7 +8,7 @@ use crate::profile::{DbOp, ResolvePhase};
 /// through the node primary key. This bounds the lookup to the call site
 /// even for popular names and high fan-out callers. Unary + keeps the
 /// name predicate out of index selection. JSON supplies the name as text.
-const DELETE_RESOLVED_EDGES_FOR_KEYS_SQL: &str = "DELETE FROM edges WHERE id IN (
+const RESOLVED_EDGES_FOR_KEYS: &str = "id IN (
     SELECT e.id
     FROM json_each(?1) AS k
     CROSS JOIN edges AS e
@@ -20,6 +20,29 @@ const DELETE_RESOLVED_EDGES_FOR_KEYS_SQL: &str = "DELETE FROM edges WHERE id IN 
      AND +n.name = json_extract(k.value, '$[3]')
     WHERE e.resolved_by IS NOT NULL
 )";
+
+fn delete_resolved_edges_for_keys_sql() -> String {
+    format!("DELETE FROM edges WHERE also_direct = 0 AND {RESOLVED_EDGES_FOR_KEYS}")
+}
+
+/// Remove the resolver's provenance while keeping the direct edge in place.
+async fn clear_overlapping_resolution(
+    conn: &libsql::Connection,
+    scope: &str,
+    params: impl libsql::params::IntoParams,
+) -> Result<()> {
+    // Visit the sparse index first. For site invalidation this avoids building
+    // the list of matching IDs when there are no overlapping edges.
+    conn.execute(
+        &format!(
+            "UPDATE edges SET resolved_by = NULL, also_direct = 0
+             WHERE also_direct = 1 AND CASE WHEN {scope} THEN 1 ELSE 0 END"
+        ),
+        params,
+    )
+    .await?;
+    Ok(())
+}
 
 /// The distinct invalidation keys of `refs`, sorted: (caller, line, edge
 /// kind, simple target name). References that differ only in column or in
@@ -2237,10 +2260,13 @@ impl Database {
             .filter(|code| *code != ResolvedBy::RailsRoute)
             .map(ResolvedBy::code)
             .collect();
+        let owned_codes = serde_json::to_string(&owned_codes)?;
+        let scope = "resolved_by IN (SELECT value FROM json_each(?1))";
+        clear_overlapping_resolution(&tx, scope, params![owned_codes.as_str()]).await?;
         let deleted = tx
             .execute(
-                "DELETE FROM edges WHERE resolved_by IN (SELECT value FROM json_each(?1))",
-                params![serde_json::to_string(&owned_codes)?],
+                &format!("DELETE FROM edges WHERE also_direct = 0 AND {scope}"),
+                params![owned_codes.as_str()],
             )
             .await?;
         invalidate.add_rows(0, deleted);
@@ -2402,24 +2428,19 @@ impl Database {
     /// from extractor-written edges and must be preserved.
     ///
     /// Each reference names an invalidation key (caller, line, edge kind,
-    /// simple target name), and every resolver-written edge matching a key is
-    /// removed, so same-line siblings and overloads that share a simple name
-    /// are cleared together (#630). Duplicate keys are removed first, and the
-    /// rest are bound as one JSON array parameter of a single DELETE, so
+    /// simple target name), and every resolver answer matching a key is
+    /// cleared, including at the edges shared with direct contributions.
+    /// Same-line siblings and overloads that share a simple name are cleared
+    /// together (#630). Duplicate keys are removed first, and the rest are
+    /// bound as one JSON array parameter, so
     /// the binding count is independent of the number of keys. The number
     /// of keys is bounded by the number of references passed in.
     /// `RESOLVE_BATCH` caps the initial fetch at 25,000 references, but an
     /// incremental pass also includes stored references at each selected
     /// (caller, line) site, which can bring the key count above 25,000.
     ///
-    /// A single statement is atomic on its own, so a failure leaves every
-    /// edge in place without an explicit transaction. That keeps this path
-    /// free of a `BEGIN` that could collide with another writer's
-    /// transaction on the shared connection (#563), stay open when the
-    /// future is dropped, or outlive a failed `COMMIT`. The write lock still
-    /// keeps the statement out of the locked write transactions. If another
-    /// writer already has an unlocked transaction on the shared connection,
-    /// the DELETE participates in it and takes effect on its commit.
+    /// The write lock covers both the provenance update and the delete. A
+    /// failed incremental pass leaves a pending resolution for the next sync.
     pub async fn delete_resolved_edges_for_refs(&self, refs: &[UnresolvedRef]) -> Result<()> {
         self.delete_resolved_edges_for_refs_counted(refs)
             .await
@@ -2443,10 +2464,12 @@ impl Database {
         let key_count = keys.len() as u64;
         drop(keys);
         let _write_guard = self.lock_writes().await;
+        clear_overlapping_resolution(self.conn(), RESOLVED_EDGES_FOR_KEYS, params![json.as_str()])
+            .await?;
         let deleted = self
             .profiled_execute(
                 DbOp::DeleteResolvedEdgesForRefs,
-                DELETE_RESOLVED_EDGES_FOR_KEYS_SQL,
+                &delete_resolved_edges_for_keys_sql(),
                 params![json],
             )
             .await
@@ -2475,15 +2498,22 @@ impl Database {
         if sites.is_empty() {
             return Ok(0);
         }
+        let _write_guard = self.lock_writes().await;
+        let scope = "kind = 'calls' AND source = ?1 AND line = ?2 AND resolved_by IS NOT NULL
+                     AND target IN (SELECT id FROM nodes WHERE name = ?3)";
+        let delete = format!("DELETE FROM edges WHERE also_direct = 0 AND {scope}");
         let mut deleted = 0u64;
         for (source, line, name) in sites {
+            clear_overlapping_resolution(
+                self.conn(),
+                scope,
+                params![source.as_str(), i64::from(*line), name.as_str()],
+            )
+            .await?;
             let changed = self
                 .conn()
                 .execute(
-                    "DELETE FROM edges
-                     WHERE kind = 'calls' AND source = ?1 AND line = ?2
-                       AND resolved_by IS NOT NULL
-                       AND target IN (SELECT id FROM nodes WHERE name = ?3)",
+                    &delete,
                     params![source.as_str(), i64::from(*line), name.as_str()],
                 )
                 .await
@@ -2788,6 +2818,49 @@ mod invalidation_tests {
     }
 
     #[tokio::test]
+    async fn site_invalidation_preserves_both_orders_of_overlapping_writes() {
+        let (_dir, db) = fixture().await;
+        let direct = Edge {
+            source: "c".into(),
+            target: "run1".into(),
+            kind: EdgeKind::Calls,
+            line: Some(3),
+            resolved_by: None,
+        };
+        // run1 already has resolver provenance. run3 was inserted directly.
+        db.insert_edge(&direct).await.unwrap();
+        db.insert_edge(&Edge {
+            target: "run3".into(),
+            resolved_by: Some(ResolvedBy::ExactMatch),
+            ..direct.clone()
+        })
+        .await
+        .unwrap();
+
+        let counts = db
+            .delete_resolved_edges_for_refs_counted(&[reference("c", "run", EdgeKind::Calls, 3, 1)])
+            .await
+            .unwrap();
+        assert_eq!(counts, (1, 1));
+        let after = db
+            .calls_edges_into(&["run1".into(), "run2".into(), "run3".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(|edge| edge.source == "c" && edge.line == Some(3))
+                .count(),
+            2
+        );
+        assert!(after.contains(&direct));
+        assert!(after.contains(&Edge {
+            target: "run3".into(),
+            ..direct
+        }));
+    }
+
+    #[tokio::test]
     async fn empty_and_unmatched_refs_change_nothing() {
         let (_dir, db) = fixture().await;
         let before = edges(&db).await;
@@ -2824,7 +2897,10 @@ mod invalidation_tests {
                 let mut rows = db
                     .conn()
                     .query(
-                        &format!("EXPLAIN QUERY PLAN {DELETE_RESOLVED_EDGES_FOR_KEYS_SQL}"),
+                        &format!(
+                            "EXPLAIN QUERY PLAN {}",
+                            delete_resolved_edges_for_keys_sql()
+                        ),
                         params![json],
                     )
                     .await

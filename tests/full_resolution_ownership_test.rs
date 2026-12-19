@@ -49,6 +49,25 @@ async fn manual_edge_survives_when_resolution_changes_its_target() {
         .await
         .expect("insert manual edge");
 
+    ts.db()
+        .conn()
+        .execute_batch(
+            "DROP INDEX idx_edges_also_direct;
+             ALTER TABLE edges DROP COLUMN also_direct;
+             PRAGMA user_version = 20;",
+        )
+        .await
+        .expect("restore the v20 edge schema");
+    drop(ts);
+    let ts = TokenSave::open(root)
+        .await
+        .expect("open and migrate the graph");
+    assert!(ts
+        .get_all_edges()
+        .await
+        .expect("read migrated graph")
+        .contains(&manual));
+
     fs::write(root.join("unrelated.ts"), "export const unrelated = 5;\n")
         .expect("add unrelated symbol");
     ts.sync().await.expect("resolve the overlapping edge");
@@ -60,7 +79,11 @@ async fn manual_edge_survives_when_resolution_changes_its_target() {
         .await
         .expect("read first sync graph")
         .iter()
-        .any(|edge| { same_site(edge) && edge.target == manual.target }));
+        .any(|edge| {
+            same_site(edge)
+                && edge.target == manual.target
+                && edge.resolved_by == Some(ResolvedBy::RelativeImport)
+        }));
 
     fs::write(root.join("a.ts"), "export const value = 2;\n")
         .expect("add a higher-priority module target");
@@ -75,9 +98,7 @@ async fn manual_edge_survives_when_resolution_changes_its_target() {
         "the import should resolve to the new module: {edges:?}"
     );
     assert!(
-        edges
-            .iter()
-            .any(|edge| same_site(edge) && edge.target == manual.target),
+        edges.contains(&manual),
         "the manually inserted edge should survive: {edges:?}"
     );
 }
