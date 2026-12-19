@@ -87,7 +87,7 @@ fn connect_retry_backoff(attempt: u32) -> std::time::Duration {
 pub struct Database {
     conn: Connection,
     /// Kept alive so the underlying database is not dropped.
-    _db: LibsqlDatabase,
+    database: LibsqlDatabase,
     read_only: bool,
     pub(super) trait_dispatch_callers: RwLock<HashMap<String, Vec<CachedTraitDispatchCaller>>>,
     /// Serializes write transactions so concurrent edit reindex and background
@@ -202,7 +202,7 @@ impl Database {
 
         let database = Self {
             conn,
-            _db: db,
+            database: db,
             read_only: false,
             trait_dispatch_callers: RwLock::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
@@ -265,7 +265,7 @@ impl Database {
 
         let database = Self {
             conn,
-            _db: db,
+            database: db,
             read_only: false,
             trait_dispatch_callers: RwLock::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
@@ -353,7 +353,7 @@ impl Database {
 
         let database = Self {
             conn,
-            _db: db,
+            database: db,
             read_only: true,
             trait_dispatch_callers: RwLock::new(HashMap::new()),
             write_lock: tokio::sync::Mutex::new(()),
@@ -365,6 +365,16 @@ impl Database {
     /// Returns a reference to the underlying libsql connection.
     pub fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Opens a connection for an isolated write transaction. Readers using
+    /// `conn()` keep seeing the committed graph while this connection writes.
+    pub(super) async fn isolated_writer(&self) -> Result<Connection> {
+        let conn = self.database.connect()?;
+        conn.busy_timeout(busy_timeout())?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
+            .await?;
+        Ok(conn)
     }
 
     /// Returns whether this handle was explicitly opened in read-only mode.

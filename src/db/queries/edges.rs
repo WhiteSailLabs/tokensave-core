@@ -1,6 +1,6 @@
 //! Edge queries and graph-edge lookups.
 use super::*;
-use crate::profile::DbOp;
+use crate::profile::{DbOp, ResolvePhase};
 
 /// Deletes resolver-written edges for the JSON array of
 /// [source, line, kind, simple target name] keys. Probe
@@ -2112,6 +2112,12 @@ impl Database {
     /// Group keys match the ones [`crate::resolution::propagate_variant_edges`]
     /// builds, except that the Go key is completed by the caller.
     pub async fn variant_group_candidates(&self) -> Result<Vec<(String, String)>> {
+        Self::variant_group_candidates_on(self.conn()).await
+    }
+
+    async fn variant_group_candidates_on(
+        conn: &libsql::Connection,
+    ) -> Result<Vec<(String, String)>> {
         let kinds = crate::resolution::CALLABLE_KIND_NAMES
             .iter()
             .map(|k| format!("'{k}'"))
@@ -2126,8 +2132,7 @@ impl Database {
                AND lower(n.file_path) LIKE '%.rs' \
                AND n.kind IN ({kinds})"
         );
-        let mut rows = self
-            .conn()
+        let mut rows = conn
             .query(&sql, ())
             .await
             .map_err(|e| TokenSaveError::Database {
@@ -2135,10 +2140,8 @@ impl Database {
                 operation: "variant_group_candidates".to_string(),
             })?;
         let mut out = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
-            if let (Ok(key), Ok(id)) = (row.get::<String>(0), row.get::<String>(1)) {
-                out.push((key, id));
-            }
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?));
         }
         Ok(out)
     }
@@ -2150,9 +2153,14 @@ impl Database {
     /// same directory — but bounded by how often a name repeats rather than by
     /// the node count, and three columns rather than a whole `Node`.
     pub async fn go_variant_candidates(&self) -> Result<Vec<(String, String, String)>> {
+        Self::go_variant_candidates_on(self.conn()).await
+    }
+
+    async fn go_variant_candidates_on(
+        conn: &libsql::Connection,
+    ) -> Result<Vec<(String, String, String)>> {
         let sql = "SELECT file_path, name, id FROM nodes                    WHERE kind = 'function' AND lower(file_path) LIKE '%.go'                      AND name IN (                        SELECT name FROM nodes                        WHERE kind = 'function' AND lower(file_path) LIKE '%.go'                        GROUP BY name HAVING COUNT(*) >= 2                      )";
-        let mut rows = self
-            .conn()
+        let mut rows = conn
             .query(sql, ())
             .await
             .map_err(|e| TokenSaveError::Database {
@@ -2160,14 +2168,8 @@ impl Database {
                 operation: "go_variant_candidates".to_string(),
             })?;
         let mut out = Vec::new();
-        while let Ok(Some(row)) = rows.next().await {
-            if let (Ok(path), Ok(name), Ok(id)) = (
-                row.get::<String>(0),
-                row.get::<String>(1),
-                row.get::<String>(2),
-            ) {
-                out.push((path, name, id));
-            }
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?, row.get(2)?));
         }
         Ok(out)
     }
@@ -2177,6 +2179,13 @@ impl Database {
     /// Chunked, because SQLite caps a statement at 999 bound parameters and a
     /// large Go corpus can exceed that in variant members alone.
     pub async fn calls_edges_into(&self, targets: &[String]) -> Result<Vec<Edge>> {
+        Self::calls_edges_into_on(self.conn(), targets).await
+    }
+
+    async fn calls_edges_into_on(
+        conn: &libsql::Connection,
+        targets: &[String],
+    ) -> Result<Vec<Edge>> {
         const CHUNK: usize = 900;
         let mut out = Vec::new();
         for chunk in targets.chunks(CHUNK) {
@@ -2191,16 +2200,126 @@ impl Database {
                 .iter()
                 .map(|t| libsql::Value::Text(t.clone()))
                 .collect();
-            let mut rows = self
-                .profiled_query(DbOp::CallsEdgesInto, &sql, libsql::params_from_iter(values))
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to query calls edges into targets: {e}"),
-                    operation: "calls_edges_into".to_string(),
-                })?;
+            let mut rows = Self::profiled_query_on(
+                conn,
+                DbOp::CallsEdgesInto,
+                &sql,
+                libsql::params_from_iter(values),
+            )
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to query calls edges into targets: {e}"),
+                operation: "calls_edges_into".to_string(),
+            })?;
             out.extend(collect_rows(&mut rows, row_to_edge, "calls_edges_into").await?);
         }
         Ok(out)
+    }
+
+    /// Publishes the complete reference-resolution result in one commit.
+    /// Rails routes are maintained by a separate pass. Edges without a
+    /// resolver provenance (and codes unknown to this build) are preserved.
+    pub(crate) async fn replace_full_resolution(
+        &self,
+        edges: &[Edge],
+        calls: &[AmbiguousCall],
+    ) -> Result<()> {
+        let _guard = self.lock_writes().await;
+        crate::cancel::check("resolve")?;
+
+        let conn = self.isolated_writer().await?;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        let mut invalidate = crate::profile::span(ResolvePhase::Invalidate);
+        let owned_codes: Vec<i64> = ResolvedBy::ALL
+            .into_iter()
+            .filter(|code| *code != ResolvedBy::RailsRoute)
+            .map(ResolvedBy::code)
+            .collect();
+        let deleted = tx
+            .execute(
+                "DELETE FROM edges WHERE resolved_by IN (SELECT value FROM json_each(?1))",
+                params![serde_json::to_string(&owned_codes)?],
+            )
+            .await?;
+        invalidate.add_rows(0, deleted);
+        invalidate.finish();
+
+        let mut insert = crate::profile::span(ResolvePhase::EdgeInsert);
+        let inserted = Self::insert_resolution_edges(&tx, edges).await?;
+        insert.add_rows(0, inserted);
+        insert.finish();
+
+        let mut variants = crate::profile::span(ResolvePhase::VariantPropagation);
+        let rust = Self::variant_group_candidates_on(&tx).await?;
+        let go = Self::go_variant_candidates_on(&tx).await?;
+        let groups = crate::resolution::variant_groups_from_candidates(&rust, &go);
+        let members: Vec<String> = groups.values().flatten().map(ToString::to_string).collect();
+        let incoming = Self::calls_edges_into_on(&tx, &members).await?;
+        let variant_edges = crate::resolution::emit_variant_edges(&groups, &incoming);
+        crate::memstats::record("sync:variants");
+        let inserted = Self::insert_resolution_edges(&tx, &variant_edges).await?;
+        variants.add_rows(0, inserted);
+        variants.finish();
+
+        let mut ambiguities = crate::profile::span(ResolvePhase::AmbiguityWrite);
+        tx.execute("DELETE FROM ambiguous_calls", ()).await?;
+        for batch in calls.chunks(1000) {
+            crate::cancel::check("resolve")?;
+            Self::insert_ambiguous_calls(&tx, batch).await?;
+        }
+        ambiguities.add_rows(0, calls.len() as u64);
+        ambiguities.finish();
+        crate::cancel::check("resolve")?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_resolution_edges(tx: &libsql::Transaction, edges: &[Edge]) -> Result<u64> {
+        if edges.is_empty() {
+            return Ok(0);
+        }
+        // One parameter per batch keeps the statement within SQLite's bind
+        // limit. Preserve the normal checks for missing endpoints and use
+        // the same provenance preference on duplicates as insert_edges.
+        let sql = format!(
+            "INSERT INTO edges (source, target, kind, line, resolved_by)
+             SELECT json_extract(e.value, '$[0]'), json_extract(e.value, '$[1]'),
+                    json_extract(e.value, '$[2]'), json_extract(e.value, '$[3]'),
+                    json_extract(e.value, '$[4]')
+             FROM json_each(?1) AS e
+             WHERE EXISTS (SELECT 1 FROM nodes WHERE id = json_extract(e.value, '$[0]'))
+               AND EXISTS (SELECT 1 FROM nodes WHERE id = json_extract(e.value, '$[1]'))
+             {EDGE_UPSERT_CLAUSE}"
+        );
+        let mut inserted = 0;
+        let stmt = tx.prepare(&sql).await?;
+        for batch in edges.chunks(1000) {
+            crate::cancel::check("resolve")?;
+            let mut rows = Vec::with_capacity(batch.len());
+            for edge in batch {
+                if edge.kind == EdgeKind::Contains {
+                    // This edge kind is represented by parent_id.
+                    tx.execute(
+                        "UPDATE nodes SET parent_id = ?1 WHERE id = ?2",
+                        params![edge.source.as_str(), edge.target.as_str()],
+                    )
+                    .await?;
+                    continue;
+                }
+                rows.push((
+                    edge.source.as_str(),
+                    edge.target.as_str(),
+                    edge.kind.as_str(),
+                    edge.line,
+                    edge.resolved_by.map(ResolvedBy::code),
+                ));
+            }
+            inserted += stmt.execute(params![serde_json::to_string(&rows)?]).await? as u64;
+            stmt.reset();
+        }
+        Ok(inserted)
     }
 
     /// Returns `(node_id, in_degree, out_degree)` for the `limit` nodes with the
@@ -2490,6 +2609,127 @@ mod invalidation_tests {
         // Extractor-written (null provenance) edge matching the `run` key.
         edge(&db, "c", "run3", "calls", 3, None).await;
         (dir, db)
+    }
+
+    #[tokio::test]
+    async fn full_replacement_rolls_back_edges_and_ambiguities_on_write_failure() {
+        let (_dir, db) = fixture().await;
+        edge(
+            &db,
+            "d",
+            "stop",
+            "calls",
+            2,
+            Some(ResolvedBy::RailsRoute.code()),
+        )
+        .await;
+        db.conn()
+            .execute(
+                "INSERT INTO files (path, content_hash, size, modified_at, indexed_at, node_count)
+             VALUES ('a.rs', '', 0, 0, 0, 7)",
+                (),
+            )
+            .await
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO ambiguous_calls VALUES ('c', 'old', 'a.rs', 3, '[\"run1\",\"run2\"]')",
+                (),
+            )
+            .await
+            .unwrap();
+        // A persistent trigger also fires on the isolated write connection.
+        // Fail after rebuilding edges and removing the old ambiguities.
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_test_ambiguity BEFORE INSERT ON ambiguous_calls
+             BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+            )
+            .await
+            .unwrap();
+
+        let previous = edges(&db).await;
+        let replacements = [Edge {
+            source: "c".into(),
+            target: "run2".into(),
+            kind: EdgeKind::Calls,
+            line: Some(3),
+            resolved_by: Some(ResolvedBy::QualifiedMatch),
+        }];
+        let ambiguities = [AmbiguousCall {
+            from_node_id: "c".into(),
+            reference_name: "new".into(),
+            file_path: "a.rs".into(),
+            line: 4,
+            column: 0,
+            candidate_node_ids: vec!["run1".into(), "run3".into()],
+        }];
+        let error = db
+            .replace_full_resolution(&replacements, &ambiguities)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("test write failure"), "{error}");
+        assert_eq!(edges(&db).await, previous);
+        assert_eq!(
+            db.get_ambiguous_calls(None, 10).await.unwrap()[0].reference_name,
+            "old"
+        );
+
+        db.conn()
+            .execute("DROP TRIGGER reject_test_ambiguity", ())
+            .await
+            .unwrap();
+        db.replace_full_resolution(&replacements, &ambiguities)
+            .await
+            .unwrap();
+        assert_eq!(
+            edges(&db).await,
+            [
+                row("c", "run2", "calls", 3),
+                row("c", "run3", "calls", 3),
+                row("d", "stop", "calls", 2),
+            ]
+        );
+        let saved = db.get_ambiguous_calls(None, 10).await.unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].reference_name, "new");
+        assert_eq!(
+            saved[0].candidate_node_ids,
+            ambiguities[0].candidate_node_ids
+        );
+    }
+
+    #[tokio::test]
+    async fn full_replacement_rebuilds_variant_edges_from_the_new_graph() {
+        let (_dir, db) = temp_db().await;
+        node(&db, "caller", "caller").await;
+        for id in ["linux", "windows"] {
+            node(&db, id, "platform").await;
+            db.conn()
+                .execute(
+                    "UPDATE nodes SET file_path = ?1 WHERE id = ?2",
+                    params![format!("platform_{id}.go"), id],
+                )
+                .await
+                .unwrap();
+        }
+        let new_edge = Edge {
+            source: "caller".into(),
+            target: "linux".into(),
+            kind: EdgeKind::Calls,
+            line: Some(5),
+            resolved_by: Some(ResolvedBy::ExactMatch),
+        };
+        db.replace_full_resolution(&[new_edge], &[]).await.unwrap();
+        assert_eq!(
+            edges(&db).await,
+            [
+                row("caller", "linux", "calls", 5),
+                row("caller", "windows", "calls", 5)
+            ]
+        );
+        db.replace_full_resolution(&[], &[]).await.unwrap();
+        assert!(edges(&db).await.is_empty());
     }
 
     #[test]
