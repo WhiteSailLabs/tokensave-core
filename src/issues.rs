@@ -11,13 +11,14 @@ use serde::{Deserialize, Serialize};
 use crate::errors::{Result, TokenSaveError};
 
 const ARCHIVE_FILENAME: &str = "issues.db";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 1;
 const INITIAL_SCHEMA: &str = "
     CREATE TABLE issue_sources (
         provider TEXT NOT NULL,
         project TEXT NOT NULL,
         generation INTEGER NOT NULL,
         cursor TEXT,
+        page_token TEXT,
         PRIMARY KEY (provider, project)
     );
     CREATE TABLE issues (
@@ -163,7 +164,8 @@ pub struct IssueArchive {
 }
 
 impl IssueArchive {
-    /// Create or migrate the archive in an existing project state directory.
+    /// Create the archive in an existing project state directory, or reopen it
+    /// after validating its schema version.
     pub async fn open(project_state: &Path) -> Result<Self> {
         let database = Builder::new_local(project_state.join(ARCHIVE_FILENAME))
             .build()
@@ -176,12 +178,9 @@ impl IssueArchive {
         let version = schema_version(&transaction).await?;
         if version == 0 {
             transaction.execute_batch(INITIAL_SCHEMA).await?;
-        }
-        if version < 2 {
             transaction
-                .execute("ALTER TABLE issue_sources ADD COLUMN page_token TEXT", ())
+                .execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), ())
                 .await?;
-            transaction.execute("PRAGMA user_version = 2", ()).await?;
         }
         transaction.commit().await?;
         Ok(archive)
@@ -196,7 +195,7 @@ impl IssueArchive {
         let archive = Self { database };
         if schema_version(&archive.connect()?).await? != SCHEMA_VERSION {
             return Err(schema_error(
-                "open the archive for writing to upgrade its schema",
+                "open the archive for writing to initialize or upgrade its schema",
             ));
         }
         Ok(archive)
@@ -579,38 +578,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_existing_rows_and_cursors(
+    async fn reopening_an_archive_preserves_rows_and_cursors(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let source = source("github", "example.org/org/repo");
         let existing = issue("42", 10);
         {
-            let database = Builder::new_local(dir.path().join(ARCHIVE_FILENAME))
-                .build()
-                .await?;
-            let connection = database.connect()?;
-            connection.execute_batch(INITIAL_SCHEMA).await?;
-            connection.execute("PRAGMA user_version = 1", ()).await?;
-            connection
-                .execute(
-                    "INSERT INTO issue_sources VALUES (?1, ?2, 1, 'saved')",
-                    params![source.provider.as_str(), source.project.as_str()],
-                )
-                .await?;
-            connection
-                .execute(
-                    "INSERT INTO issues VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        source.provider.as_str(),
-                        source.project.as_str(),
-                        existing.external_id.as_str(),
-                        existing.updated_at_ms,
-                        serde_json::to_string(&existing)?
-                    ],
+            let archive = IssueArchive::open(dir.path()).await?;
+            let start = archive.checkpoint(&source).await?;
+            archive
+                .apply(
+                    &source,
+                    &start,
+                    &complete("saved", vec![existing.clone()], vec![]),
                 )
                 .await?;
         }
-        assert!(IssueArchive::open_read_only(dir.path()).await.is_err());
+        // Reopening must not recreate the schema or lose committed state.
         IssueArchive::open(dir.path()).await?;
         let reader = IssueArchive::open_read_only(dir.path()).await?;
         assert_eq!(reader.get(&source, "42").await?, Some(existing));
