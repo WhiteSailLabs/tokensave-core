@@ -324,6 +324,7 @@ pub(crate) fn display_language_for_path(path: &str) -> &'static str {
         .as_str()
     {
         "rs" => "Rust",
+        "rt" => "Rattle",
         "go" => "Go",
         "py" | "pyi" | "pyx" => "Python",
         "js" | "jsx" | "mjs" | "cjs" => "JavaScript",

@@ -712,7 +712,7 @@ fn is_external_csharp_namespace(name: &str) -> bool {
 /// Infer a coarse language tag from a file path extension.
 pub(super) fn lang_from_path(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
-        "rs" => "rust",
+        "rs" | "rt" => "rust",
         "go" => "go",
         "py" | "pyi" => "python",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",

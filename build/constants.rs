@@ -50,4 +50,10 @@ pub const VENDORED_GRAMMARS: &[VendoredGrammar] = &[
         library: "tree_sitter_gdscript",
         sources: &["parser.c", "scanner.c"],
     },
+    VendoredGrammar {
+        feature_env: "CARGO_FEATURE_LANG_RATTLE",
+        directory: "tree-sitter-rattle",
+        library: "tree_sitter_rattle",
+        sources: &["parser.c", "scanner.c"],
+    },
 ];

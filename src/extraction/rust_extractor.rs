@@ -13,6 +13,10 @@ use crate::types::{
 /// Extracts code graph nodes and edges from Rust source files using tree-sitter.
 pub struct RustExtractor;
 
+/// Extracts Rattle code using the Rust-compatible parts of its syntax tree.
+#[cfg(feature = "lang-rattle")]
+pub struct RattleExtractor;
+
 /// Internal state used during AST traversal.
 struct ExtractionState {
     nodes: Vec<Node>,
@@ -77,10 +81,14 @@ impl RustExtractor {
     /// `file_path` is used for qualified names and node IDs (not for I/O).
     /// `source` is the Rust source code to parse.
     pub fn extract(file_path: &str, source: &str) -> ExtractionResult {
+        Self::extract_with_grammar(file_path, source, "rust")
+    }
+
+    fn extract_with_grammar(file_path: &str, source: &str, grammar: &str) -> ExtractionResult {
         let start = Instant::now();
         let mut state = ExtractionState::new(file_path, source);
 
-        let tree = match Self::parse_source(source) {
+        let tree = match Self::parse_source(source, grammar) {
             Ok(tree) => tree,
             Err(msg) => {
                 state.errors.push(msg);
@@ -134,12 +142,12 @@ impl RustExtractor {
     }
 
     /// Parse source code into a tree-sitter AST.
-    fn parse_source(source: &str) -> Result<Tree, String> {
+    fn parse_source(source: &str, grammar: &str) -> Result<Tree, String> {
         let mut parser = Parser::new();
-        let language = crate::extraction::ts_provider::language("rust");
+        let language = crate::extraction::ts_provider::language(grammar);
         parser
             .set_language(&language)
-            .map_err(|e| format!("failed to load Rust grammar: {e}"))?;
+            .map_err(|e| format!("failed to load {grammar} grammar: {e}"))?;
         parser
             .parse(source, None)
             .ok_or_else(|| "tree-sitter parse returned None".to_string())
@@ -1028,6 +1036,12 @@ impl RustExtractor {
     /// Extract the function signature (everything from `fn` up to the body `{`).
     fn extract_function_signature(state: &ExtractionState, node: TsNode<'_>) -> String {
         let text = state.node_text(node);
+        // Rattle contracts can have their own braces before the function body.
+        if let Some(contract) = node.child_by_field_name("contract") {
+            return text[..contract.start_byte() - node.start_byte()]
+                .trim()
+                .to_string();
+        }
         // Find the opening brace and take everything before it.
         if let Some(brace_pos) = text.find('{') {
             text[..brace_pos].trim().to_string()
@@ -1922,6 +1936,21 @@ impl crate::extraction::LanguageExtractor for RustExtractor {
 
     fn extract(&self, file_path: &str, source: &str) -> ExtractionResult {
         RustExtractor::extract(file_path, source)
+    }
+}
+
+#[cfg(feature = "lang-rattle")]
+impl crate::extraction::LanguageExtractor for RattleExtractor {
+    fn extensions(&self) -> &[&str] {
+        &["rt"]
+    }
+
+    fn language_name(&self) -> &'static str {
+        "Rattle"
+    }
+
+    fn extract(&self, file_path: &str, source: &str) -> ExtractionResult {
+        RustExtractor::extract_with_grammar(file_path, source, "rattle")
     }
 }
 
