@@ -4,6 +4,7 @@ use std::path::Path;
 
 mod frameworks;
 mod java;
+mod rust_modules;
 
 use super::constants::{
     CONFIDENCE_FLOOR, DIRECTORY_MODULE_STEMS, MAX_SCOPE_OWNER_DEPTH, RELATIVE_PATH_SEGMENTS,
@@ -844,6 +845,7 @@ pub struct ReferenceResolver<'a> {
     /// `Tests/<Target>/` directly below one of these are `SwiftPM` targets.
     swift_package_roots: HashSet<&'a str>,
     java: java::JavaIndex<'a>,
+    rust_imports: rust_modules::RustImports<'a>,
 }
 
 /// References paired with their position in the slice `resolve_all` was given,
@@ -860,9 +862,11 @@ impl<'a> ReferenceResolver<'a> {
         let mut suffix_cache: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
         let mut java = java::JavaIndex::default();
+        let mut rust_imports = rust_modules::RustImports::default();
 
         for node in all_nodes {
             java.insert(node);
+            rust_imports.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
             if node.kind == NodeKind::File {
                 file_nodes.insert(node.file_path.as_str(), node);
@@ -983,6 +987,7 @@ impl<'a> ReferenceResolver<'a> {
             swift_package_roots: swift_package_roots(&file_nodes),
             file_nodes,
             java,
+            rust_imports,
         }
     }
 
@@ -2859,6 +2864,7 @@ impl<'a> ReferenceResolver<'a> {
                 .filter(|n| self.is_candidate(uref, n))
                 .collect(),
         );
+        let kind_filtered = self.narrow_rust_functions(uref, kind_filtered);
         if kind_filtered.is_empty() {
             return None;
         }
@@ -2977,6 +2983,7 @@ impl<'a> ReferenceResolver<'a> {
                 kind_filtered = in_scope;
             }
         }
+        kind_filtered = self.narrow_rust_functions(uref, kind_filtered);
         if kind_filtered.is_empty() {
             return None;
         }
