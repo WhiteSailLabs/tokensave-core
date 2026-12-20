@@ -30,3 +30,7 @@ or other release assets (see [AGENTS.md](AGENTS.md)). Core and the CLI have
 independent version numbers. Publish the tested core crate first, then update
 the CLI's exact version requirement and lockfile. Validate the CLI's packaged
 installation before releasing the CLI.
+
+## Rust coding style
+
+For Rust changes, follow the [Rust style guide in AGENTS.md](AGENTS.md#rust-style-guide). It covers which sources are in scope, which rules take precedence, and what authors and reviewers check.
