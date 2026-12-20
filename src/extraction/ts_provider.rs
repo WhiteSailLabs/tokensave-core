@@ -58,6 +58,18 @@ mod gdscript_grammar {
     pub const LANGUAGE: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_gdscript) };
 }
 
+#[cfg(feature = "lang-rattle")]
+mod rattle_grammar {
+    use tree_sitter_language::LanguageFn;
+
+    unsafe extern "C" {
+        fn tree_sitter_rattle() -> *const ();
+    }
+
+    // SAFETY: the parser compiled by build.rs returns a static TSLanguage pointer.
+    pub const LANGUAGE: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_rattle) };
+}
+
 /// Cached map of language key -> `Language` built once from the bundled crate.
 static LANGUAGES: LazyLock<HashMap<&'static str, Language>> = LazyLock::new(|| {
     #[allow(unused_mut, reason = "feature-gated grammars are inserted below")]
@@ -74,6 +86,9 @@ static LANGUAGES: LazyLock<HashMap<&'static str, Language>> = LazyLock::new(|| {
 
     #[cfg(feature = "lang-gdscript")]
     map.insert("gdscript", gdscript_grammar::LANGUAGE.into());
+
+    #[cfg(feature = "lang-rattle")]
+    map.insert("rattle", rattle_grammar::LANGUAGE.into());
 
     // HLSL uses the newer LanguageFn API.
     #[cfg(feature = "lang-hlsl")]
@@ -126,6 +141,7 @@ pub fn language_for_path(path: &str) -> Option<Language> {
         .to_ascii_lowercase();
     let key = match ext.as_str() {
         "rs" => "rust",
+        "rt" => "rattle",
         "go" => "go",
         "java" => "java",
         "scala" | "sc" => "scala",

@@ -37,6 +37,7 @@ fn fence_language(file_path: &str) -> &'static str {
         .to_ascii_lowercase();
     match ext.as_str() {
         "rs" => "rust",
+        "rt" => "rattle",
         "ts" | "mts" | "cts" => "typescript",
         "tsx" => "tsx",
         "js" | "mjs" | "cjs" => "javascript",

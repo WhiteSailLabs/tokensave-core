@@ -145,6 +145,8 @@ pub use go_extractor::GoExtractor;
 pub use java_extractor::JavaExtractor;
 pub use kotlin_extractor::KotlinExtractor;
 pub use python_extractor::PythonExtractor;
+#[cfg(feature = "lang-rattle")]
+pub use rust_extractor::RattleExtractor;
 pub use rust_extractor::RustExtractor;
 pub use scala_extractor::ScalaExtractor;
 pub use svelte_extractor::SvelteExtractor;
@@ -373,6 +375,8 @@ impl LanguageRegistry {
         extractors.push(Box::new(VhdlExtractor));
         #[cfg(feature = "lang-abap")]
         extractors.push(Box::new(AbapExtractor));
+        #[cfg(feature = "lang-rattle")]
+        extractors.push(Box::new(RattleExtractor));
         #[cfg(feature = "lang-cuda")]
         extractors.push(Box::new(CudaExtractor));
         #[cfg(feature = "lang-metal")]
