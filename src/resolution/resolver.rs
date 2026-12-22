@@ -180,6 +180,17 @@ pub fn simple_ref_name(name: &str) -> &str {
     after_path.rsplit('.').next().unwrap_or(after_path)
 }
 
+/// The name of the declaration a reference can bind to. This is
+/// [`simple_ref_name`], except for a C# `new Type<...>(...)`, which binds to
+/// the type or its constructor.
+pub(crate) fn target_ref_name(name: &str) -> &str {
+    let Some(created) = name.strip_prefix("new ") else {
+        return simple_ref_name(name);
+    };
+    let without_arguments = created.split('<').next().unwrap_or(created);
+    simple_ref_name(without_arguments).trim()
+}
+
 fn qualified_name_without_file_prefix(node: &Node) -> &str {
     let mut name = node.qualified_name.as_str();
     while let Some(unqualified) = name

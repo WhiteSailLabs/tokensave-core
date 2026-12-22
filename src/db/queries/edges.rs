@@ -47,17 +47,24 @@ async fn clear_overlapping_resolution(
 /// The distinct invalidation keys of `refs`, sorted: (caller, line, edge
 /// kind, simple target name). References that differ only in column or in
 /// the qualifier of their name share a key, as their edges are matched by
-/// the same DELETE.
+/// the same DELETE. An `extends` reference has a second key, because its edge
+/// is stored as `implements` when the target is a C# or Swift interface.
 fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, &str)> {
     let mut keys: Vec<_> = refs
         .iter()
-        .map(|r| {
-            (
-                r.from_node_id.as_str(),
-                r.line,
-                r.reference_kind.as_str(),
-                crate::resolution::simple_ref_name(&r.reference_name),
-            )
+        .flat_map(|r| {
+            let stored_as =
+                (r.reference_kind == EdgeKind::Extends).then_some(EdgeKind::Implements.as_str());
+            std::iter::once(r.reference_kind.as_str())
+                .chain(stored_as)
+                .map(|kind| {
+                    (
+                        r.from_node_id.as_str(),
+                        r.line,
+                        kind,
+                        crate::resolution::target_ref_name(&r.reference_name),
+                    )
+                })
         })
         .collect();
     keys.sort_unstable();
