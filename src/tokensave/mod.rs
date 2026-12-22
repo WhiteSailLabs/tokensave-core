@@ -406,8 +406,8 @@ impl TokenSave {
         let crashed = has_dirty_sentinel(project_root, &database);
 
         // Corruption must preserve the database, including user-authored state.
-        let open_result = Database::open_with_migration_version(&db_path).await;
-        let (db, migrated_from) = match open_result {
+        let open_result = Database::open(&db_path).await;
+        let (db, _) = match open_result {
             Ok(pair) => pair,
             Err(e) if crate::db::compatibility::is_refusal(&e) => return Err(e),
             Err(e) if Database::is_corruption_error(&e) => {
@@ -466,8 +466,28 @@ impl TokenSave {
             }
             Err(e) => return Err(e),
         };
-        let schema_requires_reindex =
-            migrated_from.is_some_and(crate::db::migrations::requires_reindex);
+        let borrowed = serving_branch.is_some() && serving_branch != active_branch;
+        let mut rebuild_outdated = db
+            .get_metadata(crate::db::migrations::REBUILD_PENDING_METADATA)
+            .await?
+            .as_deref()
+            == Some("1");
+        // The rebuild reads this checkout, so an index that belongs to another
+        // branch waits for that branch and serves its old graph until then.
+        if rebuild_outdated && borrowed {
+            rebuild_outdated = false;
+            if let (Some(warning), Some(owner)) =
+                (fallback_warning.as_mut(), serving_branch.as_deref())
+            {
+                if !warning.ends_with('.') {
+                    warning.push('.');
+                }
+                warning.push_str(&format!(
+                    " This index was built by an older version, so its results may be \
+                     incomplete. Check out '{owner}' and run `tokensave sync` to rebuild it."
+                ));
+            }
+        }
 
         // Never turn I/O or lock failures into a corruption verdict. Keep the
         // sentinel until the complete source-derived graph has been rebuilt.
@@ -486,10 +506,7 @@ impl TokenSave {
         if let Some(message) = interrupted_check_message(crashed, recover_interrupted) {
             eprintln!("{message}");
         }
-        if (recover_interrupted || schema_requires_reindex)
-            && serving_branch.is_some()
-            && serving_branch != active_branch
-        {
+        if recover_interrupted && borrowed {
             return Err(TokenSaveError::Config {
                 message: "Cannot rebuild a borrowed branch database from the current checkout. \
                     Check out its owning branch and retry recovery; the dirty sentinel is preserved."
@@ -526,7 +543,10 @@ impl TokenSave {
             fallback_warning,
         };
 
-        if schema_requires_reindex || recover_interrupted {
+        // Another process that is syncing holds the lock a rebuild needs. Serve
+        // the graph as it is; the next open rebuilds it.
+        rebuild_outdated &= recovery_lock.is_some() || !sync_in_progress(project_root);
+        if rebuild_outdated || recover_interrupted {
             eprintln!(
                 "[tokensave] schema changed or operation interrupted — performing full re-index…"
             );

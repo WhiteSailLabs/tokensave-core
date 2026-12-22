@@ -164,8 +164,7 @@ impl Database {
         .await?;
         // Reinitialization is an open/migrate, never a schema-version reset.
         if db_path.exists() && std::fs::metadata(db_path)?.len() > 0 {
-            let (database, previous_version) = Self::try_open(db_path).await?;
-            return Ok((database, previous_version.is_some()));
+            return Self::try_open(db_path).await;
         }
         let db =
             Builder::new_local(db_path)
@@ -217,15 +216,10 @@ impl Database {
     /// Returns `(Self, migrated)` where `migrated` is `true` if schema
     /// migrations were applied during open.
     pub async fn open(db_path: &Path) -> Result<(Self, bool)> {
-        let (database, previous_version) = Self::open_with_migration_version(db_path).await?;
-        Ok((database, previous_version.is_some()))
-    }
-
-    pub(crate) async fn open_with_migration_version(db_path: &Path) -> Result<(Self, Option<u32>)> {
         connect_with_retry("open", || Self::try_open(db_path)).await
     }
 
-    async fn try_open(db_path: &Path) -> Result<(Self, Option<u32>)> {
+    async fn try_open(db_path: &Path) -> Result<(Self, bool)> {
         let busy = busy_timeout();
         super::compatibility::preflight_with_busy_timeout(
             db_path,
@@ -255,7 +249,7 @@ impl Database {
         super::compatibility::check(&conn, migrations::latest_version()).await?;
         let file_size = std::fs::metadata(db_path).map_or(0, |m| m.len());
         Self::apply_pragmas(&conn, file_size).await?;
-        let migrated = migrations::migrate_from(&conn).await;
+        let migrated = migrations::migrate(&conn).await;
         event(
             if migrated.is_ok() {
                 Level::Debug
@@ -264,7 +258,7 @@ impl Database {
             },
             "database",
             "migrate",
-            || serde_json::json!({ "success": migrated.is_ok(), "applied": migrated.as_ref().ok().map(Option::is_some) }),
+            || serde_json::json!({ "success": migrated.is_ok(), "applied": migrated.as_ref().ok() }),
         );
         let migrated = migrated?;
         purge_legacy_read_cache(&conn).await;
