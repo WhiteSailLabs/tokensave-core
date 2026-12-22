@@ -477,9 +477,7 @@ impl JavaExtractor {
                 // their members, and an instance block that also declares a
                 // class must not lose them.
                 "record_declaration" if owner_name.starts_with("<init>") => {
-                    Self::with_owner(state, owner_name, owner_id, |state| {
-                        Self::visit_children(state, child);
-                    });
+                    Self::visit_children(state, child);
                 }
                 "class_body" if node.kind() == "object_creation_expression" => {
                     Self::with_owner(state, owner_name, owner_id, |state| {
@@ -2178,6 +2176,14 @@ impl JavaExtractor {
             encode = target.is_none()
                 || state.body_class_scope.is_none()
                 || object.is_none_or(|o| o.kind() != "this");
+            // `this` there is the constant, but the resolver would search the enum.
+            if target.is_none()
+                && state.body_class_scope.is_some()
+                && object.is_some_and(|o| o.kind() == "this")
+                && Self::is_in_enum_constant_body(invocation)
+            {
+                encode = false;
+            }
             target
         };
         if let Some(target) = target {
@@ -2506,9 +2512,11 @@ impl JavaExtractor {
                 "method_declaration"
                 | "constructor_declaration"
                 | "class_declaration"
-                | "enum_declaration"
-                | "interface_declaration"
                 | "class_body" => continue,
+                "enum_declaration" | "interface_declaration" => {
+                    Self::extract_unowned_calls(state, child, caller, kind);
+                    continue;
+                }
                 "lambda_expression" => {
                     Self::extract_call_sites(state, child, caller, Some(EdgeKind::DeferredCalls));
                     continue;
@@ -2536,6 +2544,47 @@ impl JavaExtractor {
             }
             Self::extract_call_sites(state, child, caller, kind);
         }
+    }
+
+    /// Extracts the calls in a local enum or interface that its own visit does
+    /// not: enum constant arguments and interface constants have no caller
+    /// node, so the enclosing member keeps their calls.
+    fn extract_unowned_calls(
+        state: &mut ExtractionState,
+        declaration: TsNode<'_>,
+        caller: &str,
+        kind: Option<EdgeKind>,
+    ) {
+        let Some(body) = declaration.child_by_field_name("body") else {
+            return;
+        };
+        let mut cursor = body.walk();
+        for member in body.named_children(&mut cursor) {
+            match member.kind() {
+                "enum_constant" => {
+                    if let Some(arguments) = member.child_by_field_name("arguments") {
+                        Self::extract_call_sites(state, arguments, caller, kind);
+                    }
+                }
+                "constant_declaration" => Self::extract_call_sites(state, member, caller, kind),
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `node` lies directly in the body of an enum constant, which has
+    /// no type node of its own.
+    fn is_in_enum_constant_body(node: TsNode<'_>) -> bool {
+        let mut current = node.parent();
+        while let Some(ancestor) = current {
+            if Self::is_type_body(ancestor) {
+                return ancestor
+                    .parent()
+                    .is_some_and(|owner| owner.kind() == "enum_constant");
+            }
+            current = ancestor.parent();
+        }
+        false
     }
 
     fn extract_method_reference(state: &mut ExtractionState, node: TsNode<'_>, caller: &str) {

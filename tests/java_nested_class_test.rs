@@ -1197,3 +1197,59 @@ async fn initializer_with_a_class_keeps_local_record_calls() {
     assert_eq!(callers.len(), 1, "{callers:?}");
     assert!(callers[0].ends_with("::run"), "{callers:?}");
 }
+
+#[tokio::test]
+async fn local_types_keep_the_calls_that_no_member_of_theirs_owns() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    static int value() { return 1; }
+    static void target() {}
+    void f() {
+        interface I { Runnable R = () -> C.target(); }
+        enum E { A(C.value()); E(int n) {} }
+    }
+}"#,
+    )
+    .await;
+    assert_eq!(caller_names(&ts, "target").await, ["C.java::C::f"]);
+    assert_eq!(caller_names(&ts, "value").await, ["C.java::C::f"]);
+}
+
+#[tokio::test]
+async fn record_methods_in_an_initializer_with_a_class_reach_each_other() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    { record R() { void hit() {} void run() { this.hit(); } } class Local {} }
+}"#,
+    )
+    .await;
+    assert_eq!(caller_names(&ts, "hit").await, ["C.java::C::run"]);
+}
+
+#[tokio::test]
+async fn enum_constant_body_call_does_not_bind_to_an_enum_overload() {
+    let (_dir, ts) = index_source(
+        "E.java",
+        r#"class Host {
+    void f() {
+        class Local {
+            enum E {
+                A { void hit(int x) {} void run() { this.hit(1); } };
+                void hit(long x) {}
+                void hit(boolean x) {}
+            }
+        }
+    }
+}"#,
+    )
+    .await;
+    for node in ts.get_all_nodes().await.expect("nodes") {
+        let signature = node.signature.as_deref().unwrap_or_default();
+        if node.name == "hit" && (signature.contains("long") || signature.contains("boolean")) {
+            let callers = ts.get_callers(&node.id, 1).await.expect("callers");
+            assert!(callers.is_empty(), "{signature}: {callers:?}");
+        }
+    }
+}
