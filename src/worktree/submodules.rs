@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use gix::index::entry::{Mode, Stage};
+use gix::worktree::Index;
 
 /// A gitlink in a checkout's index, including missing checkouts.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,21 +29,31 @@ pub enum SubmoduleState {
 
 /// Return submodules in breadth-first Git index order without fetching or
 /// populating anything. Unrelated nested repositories are ignored. A directory
-/// outside Git or below a checkout root has no submodules of its own.
+/// outside Git or different from the configured worktree root has no
+/// submodules of its own. Missing or unreadable child indexes are reported
+/// as [`SubmoduleState::Unavailable`] without interrupting sibling discovery.
 ///
 /// # Errors
-/// Returns an error for an unreadable root or index, or an invalid gitlink path.
+/// Returns an error for an unreadable root or root index, or an invalid gitlink path.
 pub fn discover_submodules(root: &Path) -> io::Result<Vec<Submodule>> {
     let root = root.canonicalize()?;
     if !root.join(".git").try_exists()? {
         return Ok(Vec::new());
     }
     let repo = gix::open(&root).map_err(io::Error::other)?;
+    if !repo
+        .workdir()
+        .is_some_and(|dir| super::same_path(dir, &root))
+    {
+        return Ok(Vec::new());
+    }
+    // An unborn root may have no index yet. For children require an actual
+    // index before reporting CheckedOut and reuse that snapshot in the queue.
+    let index = repo.index_or_empty().map_err(io::Error::other)?;
     let mut seen = HashSet::from([repo.git_dir().canonicalize()?]);
-    let mut queue = VecDeque::from([(root, repo)]);
+    let mut queue = VecDeque::from([(root, index)]);
     let mut found = Vec::new();
-    while let Some((parent, repo)) = queue.pop_front() {
-        let index = repo.index_or_empty().map_err(io::Error::other)?;
+    while let Some((parent, index)) = queue.pop_front() {
         for entry in index.entries() {
             if entry.mode != Mode::COMMIT || entry.stage() != Stage::Unconflicted {
                 continue;
@@ -78,7 +89,7 @@ fn checkout(
     parent: &Path,
     relative: &Path,
     seen: &mut HashSet<PathBuf>,
-) -> Result<gix::Repository, SubmoduleState> {
+) -> Result<Index, SubmoduleState> {
     let mut path = parent.to_owned();
     for part in relative {
         path.push(part);
@@ -102,7 +113,7 @@ fn checkout(
     {
         return Err(SubmoduleState::Unavailable);
     }
-    Ok(repo)
+    repo.index().map_err(|_| SubmoduleState::Unavailable)
 }
 
 fn metadata(path: &Path) -> Result<fs::Metadata, SubmoduleState> {

@@ -116,3 +116,43 @@ fn never_follow_a_replaced_parent_directory() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].state, SubmoduleState::Unavailable);
 }
+
+#[test]
+fn missing_and_corrupt_indexes_do_not_hide_healthy_siblings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let parent = base.join("parent");
+    repo(&parent);
+    repo(&base.join("leaf"));
+    for name in ["broken", "healthy", "missing"] {
+        git(&parent, &["submodule", "add", "../leaf", name]);
+    }
+    let modules = parent.join(".git/modules");
+    fs::write(modules.join("broken/index"), b"invalid index").unwrap();
+    fs::remove_file(modules.join("missing/index")).unwrap();
+
+    let children = worktree::discover_submodules(&parent).unwrap();
+    assert_eq!(children.len(), 3);
+    for child in children {
+        let expected = if child.path == parent.join("healthy") {
+            SubmoduleState::CheckedOut
+        } else {
+            SubmoduleState::Unavailable
+        };
+        assert_eq!(child.state, expected, "{child:?}");
+    }
+    fs::write(parent.join(".git/index"), b"invalid index").unwrap();
+    assert!(worktree::discover_submodules(&parent).is_err());
+}
+
+#[test]
+fn configured_worktree_must_match_the_requested_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("parent");
+    repo(&parent);
+    repo(&tmp.path().join("leaf"));
+    git(&parent, &["submodule", "add", "../leaf", "child"]);
+    fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+    git(&parent, &["config", "core.worktree", "../../elsewhere"]);
+    assert!(worktree::discover_submodules(&parent).unwrap().is_empty());
+}

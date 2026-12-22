@@ -153,7 +153,10 @@ Hosts can opt into separate indexes for populated submodules during explicit
 initialization. `UserConfig::init_submodules` defaults to false. Discovery reads
 the Git index at each checkout, follows only unconflicted gitlinks and never
 fetches, checks out files or creates an index. A missing checkout is reported
-once, since its nested gitlinks cannot be inspected.
+once, since its nested gitlinks cannot be inspected. A child with a missing
+or unreadable Git index is unavailable. Its siblings are still inspected.
+If Git assigns the requested root a different worktree, discovery returns
+an empty list.
 
 ```rust
 use tokensave_core::tokensave::TokenSave;
