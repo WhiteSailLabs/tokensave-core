@@ -155,6 +155,7 @@ fn current_branch_gix(project_root: &Path) -> Option<String> {
 
 fn current_branch_git(project_root: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["symbolic-ref", "-q", "HEAD"])
         .current_dir(project_root)
         .output()
@@ -204,6 +205,7 @@ fn local_branches_gix(project_root: &Path) -> Option<std::collections::HashSet<S
 
 fn local_branches_git(project_root: &Path) -> Option<std::collections::HashSet<String>> {
     let output = std::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["for-each-ref", "--format=%(refname:strip=2)", "refs/heads"])
         .current_dir(project_root)
         .output()
@@ -247,6 +249,7 @@ pub fn branch_exists(project_root: &Path, name: &str) -> Option<bool> {
     }
     for refname in branch_refs(name) {
         let status = std::process::Command::new("git")
+            .stdin(std::process::Stdio::null())
             .args(["show-ref", "--verify", "--quiet", &refname])
             .current_dir(project_root)
             .status()
