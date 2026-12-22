@@ -879,7 +879,7 @@ impl<'a> ReferenceResolver<'a> {
             ))
         });
 
-        for node in ordered {
+        for &node in &ordered {
             java.insert(node);
             rust_imports.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
@@ -967,7 +967,7 @@ impl<'a> ReferenceResolver<'a> {
         // in-scope qualifier (alias, or the package identifier derived from the
         // import path — handling `/vN` versioned paths) -> the full import path.
         let mut go_import_qualifiers: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for node in all_nodes {
+        for &node in &ordered {
             if node.kind != NodeKind::Use || lang_from_path(&node.file_path) != "go" {
                 continue;
             }
@@ -984,10 +984,18 @@ impl<'a> ReferenceResolver<'a> {
             if qualifier == "_" || qualifier == "." {
                 continue;
             }
-            go_import_qualifiers
+            let qualifiers = go_import_qualifiers
                 .entry(node.file_path.clone())
-                .or_default()
-                .insert(qualifier, path.to_string());
+                .or_default();
+            // An alias is certain; a name taken from the path is a guess,
+            // since the package there may declare another one.
+            if node.name.contains(" as ") {
+                qualifiers.insert(qualifier, path.to_string());
+            } else {
+                qualifiers
+                    .entry(qualifier)
+                    .or_insert_with(|| path.to_string());
+            }
         }
 
         Self {

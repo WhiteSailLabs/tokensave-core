@@ -48,12 +48,28 @@ async fn calls(ts: &TokenSave) -> Vec<String> {
     calls
 }
 
+/// Two imports whose paths end in `client`, one of which declares another
+/// package name. Only the first is what `client.Fetch` can mean.
+const GO_MAIN: &str = "package main\n\nimport (\n\tclient \"example.com/m/a/client\"\n\t\
+    \"example.com/m/b/client\"\n)\n\nfunc main() {\n\tclient.Fetch()\n\tother.Fetch()\n}\n";
+
 #[tokio::test]
 async fn reversed_node_order_resolves_to_the_same_target() {
     let dir = TempDir::new().expect("temp dir");
     write(dir.path(), "src/lib.rs", LIB);
     write(dir.path(), "src/db.rs", DB);
     write(dir.path(), "src/run.rs", RUN);
+    write(dir.path(), "main.go", GO_MAIN);
+    write(
+        dir.path(),
+        "a/client/a.go",
+        "package client\n\nfunc Fetch() {}\n",
+    );
+    write(
+        dir.path(),
+        "b/client/b.go",
+        "package other\n\nfunc Fetch() {}\n",
+    );
     let ts = TokenSave::init(dir.path()).await.expect("init");
     ts.sync().await.expect("sync");
     let nodes = ts.get_all_nodes().await.expect("nodes");
@@ -76,6 +92,12 @@ async fn reversed_node_order_resolves_to_the_same_target() {
         forward.iter().any(|(name, _, _)| name == "Val::from"),
         "{forward:?}"
     );
+    let fetch = forward
+        .iter()
+        .find(|(name, _, _)| name == "client.Fetch")
+        .and_then(|(_, _, target)| nodes.iter().find(|node| node.id == *target))
+        .expect("client.Fetch resolves");
+    assert_eq!(fetch.file_path, "a/client/a.go");
     assert_eq!(forward, targets(&reversed));
 }
 
