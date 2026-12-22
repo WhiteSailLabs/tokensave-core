@@ -468,7 +468,17 @@ impl JavaExtractor {
                 }
                 "enum_declaration" | "interface_declaration" => {
                     Self::with_owner(state, owner_name, owner_id, |state| {
-                        Self::visit_node(state, child);
+                        Self::with_body_class_identity(state, child, "<local>", |state| {
+                            Self::visit_node(state, child);
+                        });
+                    });
+                }
+                // Records have no node of their own. The generic walk indexes
+                // their members, and an instance block that also declares a
+                // class must not lose them.
+                "record_declaration" if owner_name.starts_with("<init>") => {
+                    Self::with_owner(state, owner_name, owner_id, |state| {
+                        Self::visit_children(state, child);
                     });
                 }
                 "class_body" if node.kind() == "object_creation_expression" => {
@@ -2142,8 +2152,7 @@ impl JavaExtractor {
         let mut name = Self::extract_method_invocation_name(state, invocation);
         let object = invocation.child_by_field_name("object");
         let local = object.and_then(|object| Self::local_receiver_class(state, object));
-        let mut encode =
-            !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"));
+        let mut encode = true;
         let target = if let Some((declaration, exact)) = local {
             let target = exact
                 .then(|| Self::local_receiver_target(state, declaration, invocation))
@@ -2164,7 +2173,12 @@ impl JavaExtractor {
             }
             target
         } else {
-            Self::body_class_this_target(state, invocation)
+            let target = Self::body_class_this_target(state, invocation);
+            // A direct edge needs no evidence; overloads are left to the resolver.
+            encode = target.is_none()
+                || state.body_class_scope.is_none()
+                || object.is_none_or(|o| o.kind() != "this");
+            target
         };
         if let Some(target) = target {
             state.edges.push(Edge {

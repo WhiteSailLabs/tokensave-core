@@ -1133,3 +1133,67 @@ async fn local_enums_own_their_calls_in_every_enclosing_body() {
         );
     }
 }
+
+#[tokio::test]
+async fn local_class_in_an_initializer_resolves_overloads_through_this() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    {
+        class Local {
+            void hit(int x) {}
+            void hit(boolean x) {}
+            void run() { this.hit(1); }
+        }
+    }
+}"#,
+    )
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    for (signature, expected) in [("hit(int x)", 1), ("hit(boolean x)", 0)] {
+        let target = nodes
+            .iter()
+            .find(|n| {
+                n.signature
+                    .as_deref()
+                    .is_some_and(|s| s.contains(signature))
+            })
+            .expect("overload");
+        let callers = ts.get_callers(&target.id, 1).await.expect("callers");
+        assert_eq!(callers.len(), expected, "{signature}");
+    }
+}
+
+#[tokio::test]
+async fn local_enum_keeps_a_member_enum_on_the_same_line() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        "class C { enum E { MEMBER } void f() { enum E { LOCAL } } }",
+    )
+    .await;
+    let mut enums: Vec<_> = ts
+        .get_all_nodes()
+        .await
+        .expect("nodes")
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Enum)
+        .map(|n| n.qualified_name)
+        .collect();
+    enums.sort();
+    assert_eq!(enums, ["C.java::C::E", "C.java::C::f::E"]);
+}
+
+#[tokio::test]
+async fn initializer_with_a_class_keeps_local_record_calls() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    static void target() {}
+    { record R() { void run() { C.target(); } } class Local {} }
+}"#,
+    )
+    .await;
+    let callers = caller_names(&ts, "target").await;
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert!(callers[0].ends_with("::run"), "{callers:?}");
+}
