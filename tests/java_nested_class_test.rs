@@ -1281,3 +1281,59 @@ async fn local_enum_field_initializers_and_constant_arguments_keep_their_members
     assert_eq!(callers.len(), 1, "{callers:?}");
     assert!(callers[0].ends_with("::run"), "{callers:?}");
 }
+
+#[tokio::test]
+async fn local_enum_initializer_blocks_keep_their_eager_calls() {
+    let (_dir, ts) = index_source(
+        "Host.java",
+        r#"class Host {
+    static void register() {}
+    static void prepare() {}
+    static void later() {}
+    void install() {
+        enum Mode {
+            DEFAULT;
+            static { Host.register(); Runnable r = () -> Host.later(); }
+            { Host.prepare(); }
+        }
+    }
+}"#,
+    )
+    .await;
+    assert_eq!(
+        caller_names(&ts, "register").await,
+        ["Host.java::Host::install"]
+    );
+    assert_eq!(
+        caller_names(&ts, "prepare").await,
+        ["Host.java::Host::install"]
+    );
+    let later = caller_names(&ts, "later").await;
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert!(later[0].contains("::Mode::<static_init>"), "{later:?}");
+}
+
+#[tokio::test]
+async fn local_interface_constant_keeps_its_anonymous_class() {
+    let (_dir, ts) = index_source(
+        "Host.java",
+        r#"class Base { public void run() {} }
+class Host {
+    void install() {
+        interface Defaults { Base TASK = new Base() { public void run() { super.run(); } }; }
+    }
+}"#,
+    )
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let base = nodes
+        .iter()
+        .find(|n| n.qualified_name == "Host.java::Base::run")
+        .expect("Base.run");
+    let callers = ts.get_callers(&base.id, 1).await.expect("callers");
+    let callers: Vec<_> = callers.iter().map(|(n, _)| &n.qualified_name).collect();
+    assert_eq!(
+        callers,
+        ["Host.java::Host::install::Defaults::<anonymous>::run"]
+    );
+}

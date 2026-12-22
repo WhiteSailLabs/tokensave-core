@@ -50,7 +50,7 @@ struct ExtractionState {
     body_class_scope: Option<String>,
     body_class_methods: Option<BodyClassMethods>,
     has_local_classes: bool,
-    /// Skip lambdas and method references, which the field node records.
+    /// Skip lambdas and method references, which the member's own node records.
     eager_calls_only: bool,
     local_receiver_methods: HashMap<usize, BodyClassMethods>,
     initializer_ids: HashSet<String>,
@@ -210,6 +210,14 @@ impl JavaExtractor {
             "constructor_declaration" => Self::visit_constructor(state, node),
             "field_declaration" => Self::visit_field(state, node),
             "static_initializer" => Self::visit_initializer(state, node, "<static_init>"),
+            // A constant of a local interface has no node, so its anonymous
+            // classes belong to the interface.
+            "constant_declaration" if state.body_class_scope.is_some() => {
+                if let Some((name, id)) = state.node_stack.pop() {
+                    Self::visit_body_classes(state, node, &name, &id);
+                    state.node_stack.push((name, id));
+                }
+            }
             // Keep plain instance blocks out of the graph. A nested class
             // needs an owner even when the block has no deferred calls.
             "block"
@@ -2556,8 +2564,8 @@ impl JavaExtractor {
 
     /// Extracts the calls in a local enum or interface that its own visit does
     /// not: enum constant arguments and interface constants have no caller
-    /// node, and a field node records only the deferred calls of its
-    /// initializer, so the enclosing member keeps the others.
+    /// node, and field and initializer nodes record only deferred calls, so
+    /// the enclosing member keeps the others.
     fn extract_unowned_calls(
         state: &mut ExtractionState,
         declaration: TsNode<'_>,
@@ -2587,7 +2595,7 @@ impl JavaExtractor {
                     }
                 }
                 "constant_declaration" => Self::extract_call_sites(state, member, caller, kind),
-                "field_declaration" => {
+                "field_declaration" | "static_initializer" | "block" => {
                     let outer = std::mem::replace(&mut state.eager_calls_only, true);
                     Self::extract_call_sites(state, member, caller, kind);
                     state.eager_calls_only = outer;
