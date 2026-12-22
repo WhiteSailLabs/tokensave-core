@@ -2,6 +2,7 @@
 ///
 /// Parses TypeScript (.ts, .tsx, .mts, .cts) and JavaScript (.js, .jsx, .mjs, .cjs)
 /// source files and emits nodes and edges for the code graph.
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Range, Tree};
@@ -14,6 +15,8 @@ use crate::resolution::js_specifier::{
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
+
+mod vue_options;
 
 /// Extracts code graph nodes and edges from TypeScript/JavaScript source files
 /// using tree-sitter.
@@ -127,7 +130,16 @@ impl TypeScriptExtractor {
 
         for (extension, range) in regions {
             match Self::parse_source(source, extension, range) {
-                Ok(tree) => Self::visit_children(&mut state, tree.root_node()),
+                Ok(tree) => {
+                    Self::visit_children(&mut state, tree.root_node());
+                    if range.is_some()
+                        && Path::new(file_path)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"))
+                    {
+                        vue_options::visit(&mut state, tree.root_node());
+                    }
+                }
                 Err(message) if range.is_none() => {
                     state.nodes.clear();
                     state.errors.push(message);
@@ -967,7 +979,10 @@ impl TypeScriptExtractor {
     fn visit_method(state: &mut ExtractionState, node: TsNode<'_>) -> String {
         let name = find_child_by_kind(node, "property_identifier")
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+        Self::named_method(state, node, name)
+    }
 
+    fn named_method(state: &mut ExtractionState, node: TsNode<'_>, name: String) -> String {
         let kind = if name == "constructor" {
             NodeKind::Constructor
         } else {
@@ -1061,6 +1076,10 @@ impl TypeScriptExtractor {
     fn visit_field(state: &mut ExtractionState, node: TsNode<'_>) -> String {
         let name = find_child_by_kind(node, "property_identifier")
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+        Self::named_field(state, node, name)
+    }
+
+    fn named_field(state: &mut ExtractionState, node: TsNode<'_>, name: String) -> String {
         let visibility = Self::extract_ts_accessibility(state, node);
         let text = state.node_text(node);
         let start_line = node.start_position().row as u32;
