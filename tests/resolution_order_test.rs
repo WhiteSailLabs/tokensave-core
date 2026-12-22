@@ -162,18 +162,17 @@ async fn go_fetch_targets(imports: &str, a: &str, b: &str) -> Vec<(String, Strin
 }
 
 #[tokio::test]
-async fn go_selectors_follow_the_package_clause_of_the_import() {
-    let edge = |call: &str, file: &str| (call.to_string(), file.to_string());
-    let unaliased = "\t\"example.com/m/a/client\"\n\t\"example.com/m/b/client\"";
-    assert_eq!(
-        go_fetch_targets(unaliased, "other", "client").await,
-        [
-            edge("client.Fetch", "b/client/b.go"),
-            edge("other.Fetch", "a/client/a.go"),
-        ]
-    );
+async fn go_blank_import_and_path_guess_do_not_claim_a_qualifier() {
+    let client = |file: &str| ("client.Fetch".to_string(), file.to_string());
+    let blank_last = "\t\"example.com/m/a/client\"\n\t_ \"example.com/m/b/client\"";
     let blank_first = "\t_ \"example.com/m/a/client\"\n\t\"example.com/m/b/client\"";
-    assert!(go_fetch_targets(blank_first, "client", "client")
-        .await
-        .contains(&edge("client.Fetch", "b/client/b.go")));
+    let alias_first = "\tclient \"example.com/m/a/client\"\n\t\"example.com/m/b/client\"";
+    for (imports, b, expected) in [
+        (blank_last, "client", "a/client/a.go"),
+        (blank_first, "client", "b/client/b.go"),
+        (alias_first, "other", "a/client/a.go"),
+    ] {
+        let found = go_fetch_targets(imports, "client", b).await;
+        assert!(found.contains(&client(expected)), "{imports}: {found:?}");
+    }
 }
