@@ -185,3 +185,29 @@ async fn handle_older_than_a_detached_reinit_does_not_name_its_index() {
     let _ = old.sync().await;
     assert!(load_branch_meta(&get_tokensave_dir(root)).is_none());
 }
+
+#[tokio::test]
+async fn a_handle_from_before_the_index_was_named_does_not_write_another_branch() {
+    let dir = detached_repository();
+    let root = dir.path();
+    commit(root, "pub fn pinned_only() {}\n");
+    let ts = TokenSave::init(root).await.expect("init");
+    ts.index_all().await.expect("index");
+    drop(ts);
+
+    git(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "pub fn on_feature() {}\n");
+    let old = TokenSave::open(root).await.expect("open feature unnamed");
+    git(root, &["switch", "-q", "main"]);
+    let main = TokenSave::open(root).await.expect("open main");
+    main.sync().await.expect("sync main");
+    assert!(load_branch_meta(&get_tokensave_dir(root)).is_some());
+
+    git(root, &["switch", "-q", "feature"]);
+    assert!(TokenSave::is_initialized(root));
+    // Tracking a second branch gives each branch its own database.
+    drop(TokenSave::open(root).await.expect("track feature"));
+    assert!(old.sync().await.is_err());
+    let names = names(&main).await;
+    assert!(!names.contains(&"on_feature".to_string()), "{names:?}");
+}

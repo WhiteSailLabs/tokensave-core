@@ -114,10 +114,14 @@ impl BranchRuntime {
             warning: None,
         };
         let root = initial.project_root();
-        if branch_meta::load_branch_meta(&get_tokensave_dir(root)).is_none() {
+        let previous = lease.current.as_deref().unwrap_or(initial);
+        // An index that began on a detached HEAD has no metadata yet, but its
+        // project does use branches, so it follows the checkout too (#57).
+        if branch_meta::load_branch_meta(&get_tokensave_dir(root)).is_none()
+            && !previous.is_unnamed_index().await
+        {
             return Ok(lease);
         }
-        let previous = lease.current.as_deref().unwrap_or(initial);
         let branch = branch::current_branch(root);
         if branch.as_deref() == previous.active_branch() {
             if lease.current.is_some()
@@ -148,7 +152,7 @@ impl BranchRuntime {
         let mut outcome = RefreshOutcome::Refreshed;
         // Never synchronize an ancestor/default fallback with another branch's
         // source. Detached HEAD retains the established default-index policy.
-        if next.fallback_warning.is_none() && branch.is_some() {
+        if next.fallback_warning.is_none() && (branch.is_some() || next.is_unnamed_index().await) {
             match next.find_stale_files_bounded().await {
                 AutoSyncScope::Sync(_) => {
                     outcome = next.sync_branch_context_bounded(self.lock_wait).await?;
@@ -750,6 +754,48 @@ mod tests {
         git(tmp.path(), &["checkout", "-b", "legacy"]);
         let runtime = BranchRuntime::isolated();
         assert!(!runtime.lease(&legacy).await.unwrap().is_switched());
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_index_follows_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        drop(project(root).await);
+        let default = branch::current_branch(root).unwrap();
+        git(root, &["checkout", "--detach"]);
+        std::fs::write(root.join("pinned.rs"), "pub fn pinned_only() {}\n").unwrap();
+        git(root, &["add", "pinned.rs"]);
+        git(root, &["commit", "-m", "pinned"]);
+        let pinned = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let pinned = String::from_utf8(pinned.stdout).unwrap();
+        let initial = TokenSave::init(root).await.unwrap();
+        initial.index_all().await.unwrap();
+        assert!(initial.is_unnamed_index().await);
+
+        let runtime = BranchRuntime::isolated();
+        let has_pinned = |graph: Vec<Node>| graph.iter().any(|n| n.name == "pinned_only");
+        git(root, &["checkout", "-b", "other", &default]);
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(!has_pinned(
+            lease.graph().unwrap().get_all_nodes().await.unwrap()
+        ));
+        drop(lease);
+        git(root, &["checkout", pinned.trim()]);
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(has_pinned(
+            lease.graph().unwrap().get_all_nodes().await.unwrap()
+        ));
+        drop(lease);
+        git(root, &["checkout", &default]);
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(!has_pinned(
+            lease.graph().unwrap().get_all_nodes().await.unwrap()
+        ));
+        assert!(branch_meta::load_branch_meta(&get_tokensave_dir(root)).is_some());
     }
 }
 
