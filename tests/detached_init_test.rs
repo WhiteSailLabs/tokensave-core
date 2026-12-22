@@ -16,6 +16,9 @@ fn git(dir: &Path, args: &[&str]) {
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
         .args(args)
         .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .expect("run git");
     assert!(output.status.success(), "git {args:?}: {output:?}");
@@ -108,16 +111,24 @@ async fn divergent_detached_init_drops_metadata_of_an_earlier_index() {
 }
 
 #[tokio::test]
-async fn detached_handle_refuses_to_index_a_branch_checked_out_later() {
+async fn detached_handle_follows_the_checkout_and_names_the_default_branch() {
     let dir = detached_repository();
     let root = dir.path();
     commit(root, "pub fn pinned_only() {}\n");
     let ts = TokenSave::init(root).await.expect("init");
     ts.index_all().await.expect("index");
 
+    git(root, &["switch", "-q", "-c", "other"]);
+    ts.sync().await.expect("sync another branch");
+    assert!(load_branch_meta(&get_tokensave_dir(root)).is_none());
+
     git(root, &["switch", "-q", "main"]);
-    let error = ts.sync().await.err().expect("the checkout changed");
-    assert!(error.to_string().contains("Git branch changed"), "{error}");
+    ts.sync().await.expect("sync main");
+    let names = names(&ts).await;
+    assert!(names.contains(&"on_main".to_string()), "{names:?}");
+    assert!(!names.contains(&"pinned_only".to_string()), "{names:?}");
+    let meta = load_branch_meta(&get_tokensave_dir(root)).expect("named");
+    assert_eq!(meta.default_branch, "main");
 }
 
 #[tokio::test]
@@ -158,4 +169,19 @@ async fn detached_reinit_keeps_metadata_when_no_default_branch_is_known() {
     git(root, &["checkout", "-q", "--detach"]);
     drop(TokenSave::init(root).await.expect("init detached"));
     assert!(load_branch_meta(&get_tokensave_dir(root)).is_some());
+}
+
+#[tokio::test]
+async fn handle_older_than_a_detached_reinit_does_not_name_its_index() {
+    let dir = detached_repository();
+    let root = dir.path();
+    git(root, &["switch", "-q", "main"]);
+    let old = TokenSave::init(root).await.expect("init main");
+    old.index_all().await.expect("index main");
+
+    git(root, &["checkout", "-q", "--detach"]);
+    commit(root, "pub fn pinned_only() {}\n");
+    drop(TokenSave::init(root).await.expect("init detached"));
+    let _ = old.sync().await;
+    assert!(load_branch_meta(&get_tokensave_dir(root)).is_none());
 }

@@ -768,12 +768,6 @@ pub(crate) fn borrowed_index_owner<'a>(
     multi_branch.then_some(owner)
 }
 
-fn checkout_changed() -> TokenSaveError {
-    TokenSaveError::Config {
-        message: "Git branch changed; acquire a fresh branch context before writing".into(),
-    }
-}
-
 /// The error for a write through a borrowed index. It names the remedy.
 pub(crate) fn borrowed_index_refusal(active_branch: Option<&str>, owner: &str) -> TokenSaveError {
     let message = match active_branch {
@@ -819,16 +813,12 @@ impl TokenSave {
         }
         let Some(meta) = branch_meta::load_branch_meta(&get_tokensave_dir(&self.project_root))
         else {
-            // A single unnamed index serves every branch, but a handle opened
-            // on a detached HEAD does not know the branch checked out since.
-            if self.active_branch.is_none() && branch::current_branch(&self.project_root).is_some()
-            {
-                return Err(checkout_changed());
-            }
             return Ok(());
         };
         if branch::current_branch(&self.project_root) != self.active_branch {
-            return Err(checkout_changed());
+            return Err(TokenSaveError::Config {
+                message: "Git branch changed; acquire a fresh branch context before writing".into(),
+            });
         }
         if let Some(owner) = borrowed_index_owner(
             &meta,

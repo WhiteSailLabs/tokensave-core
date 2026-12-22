@@ -2608,19 +2608,23 @@ impl TokenSave {
     /// Records the default branch for an index that began on a detached HEAD,
     /// once a complete pass has indexed that branch. Tracking other branches
     /// needs a named default to copy from.
+    ///
+    /// Reads the current checkout, not the one this handle was opened on: an
+    /// unnamed index follows the checkout, also through a handle kept open.
     async fn name_unnamed_index(&self) -> Result<()> {
-        let Some(active) = self.active_branch.as_deref() else {
+        let unnamed = self.db.get_metadata(UNNAMED_CHECKOUT_METADATA).await?;
+        if unnamed.as_deref() != Some("1") {
+            return Ok(());
+        }
+        let Some(active) = crate::branch::current_branch(&self.project_root) else {
             return Ok(());
         };
-        let unnamed = self.db.get_metadata(UNNAMED_CHECKOUT_METADATA).await?;
-        if unnamed.as_deref() != Some("1")
-            || crate::branch::detect_default_branch(&self.project_root).as_deref() != Some(active)
-        {
+        if crate::branch::detect_default_branch(&self.project_root).as_ref() != Some(&active) {
             return Ok(());
         }
         let dir = get_tokensave_dir(&self.project_root);
         if branch_meta::load_branch_meta(&dir).is_none() {
-            branch_meta::save_branch_meta(&dir, &branch_meta::BranchMeta::new(active))?;
+            branch_meta::save_branch_meta(&dir, &branch_meta::BranchMeta::new(&active))?;
         }
         self.db.set_metadata(UNNAMED_CHECKOUT_METADATA, "0").await
     }
