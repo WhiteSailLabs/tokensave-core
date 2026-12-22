@@ -136,6 +136,34 @@ where
     }
 }
 
+/// `path` made absolute with its symlinks followed, so that a connection opened
+/// later reaches the same file after the process changes its working directory
+/// or a link is pointed elsewhere. `SQLite`'s own names
+/// (`:memory:`, `file:` URIs and the empty name) are kept.
+fn pinned_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let sqlite_name = path
+        .to_str()
+        .is_some_and(|name| name.is_empty() || name == ":memory:" || name.starts_with("file:"));
+    if sqlite_name {
+        return Ok(path.to_path_buf());
+    }
+    let path = std::path::absolute(path)?;
+    // Windows returns `\\?\` paths, which not every consumer accepts.
+    if cfg!(windows) {
+        return Ok(path);
+    }
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
+    // A database about to be created: only its directory exists.
+    Ok(match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .map_or_else(|_| path.clone(), |parent| parent.join(name)),
+        _ => path,
+    })
+}
+
 impl Database {
     /// Creates a new database at `db_path`, creating parent directories if needed.
     ///
@@ -167,14 +195,13 @@ impl Database {
             let (database, previous_version) = Self::try_open(db_path).await?;
             return Ok((database, previous_version.is_some()));
         }
-        let db =
-            Builder::new_local(db_path)
-                .build()
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to open database: {e}"),
-                    operation: "initialize".to_string(),
-                })?;
+        let db = Builder::new_local(pinned_path(db_path)?)
+            .build()
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to open database: {e}"),
+                operation: "initialize".to_string(),
+            })?;
 
         let conn = db.connect().map_err(|e| TokenSaveError::Database {
             message: format!("failed to connect to database: {e}"),
@@ -233,14 +260,13 @@ impl Database {
             busy,
         )
         .await?;
-        let db =
-            Builder::new_local(db_path)
-                .build()
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to open database: {e}"),
-                    operation: "open".to_string(),
-                })?;
+        let db = Builder::new_local(pinned_path(db_path)?)
+            .build()
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to open database: {e}"),
+                operation: "open".to_string(),
+            })?;
 
         let conn = db.connect().map_err(|e| TokenSaveError::Database {
             message: format!("failed to connect to database: {e}"),
@@ -375,11 +401,20 @@ impl Database {
 
     /// Opens a connection for an isolated write transaction. Readers using
     /// `conn()` keep seeing the committed graph while this connection writes.
+    /// `PRAGMA query_only` set on `conn()` applies to it as well.
     pub(super) async fn isolated_writer(&self) -> Result<Connection> {
         let conn = self.database.connect()?;
         conn.busy_timeout(busy_timeout())?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
             .await?;
+        let mut rows = self.conn.query("PRAGMA query_only", ()).await?;
+        let query_only = match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? != 0,
+            None => false,
+        };
+        if query_only {
+            conn.execute_batch("PRAGMA query_only = ON;").await?;
+        }
         Ok(conn)
     }
 
@@ -706,6 +741,32 @@ async fn purge_legacy_read_cache(conn: &Connection) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_paths_are_pinned_to_the_opening_directory() {
+        let pinned = pinned_path(Path::new("graph.db")).unwrap();
+        let here = std::env::current_dir().unwrap();
+        #[cfg(not(windows))]
+        let here = here.canonicalize().unwrap();
+        assert_eq!(pinned, here.join("graph.db"));
+        for name in [":memory:", "", "file:graph.db?mode=ro"] {
+            assert_eq!(pinned_path(Path::new(name)).unwrap(), Path::new(name));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_paths_follow_symlinks_when_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("current")).unwrap();
+        let through_link = root.join("current/graph.db");
+        // Before and after the file exists.
+        assert_eq!(pinned_path(&through_link).unwrap(), root.join("a/graph.db"));
+        std::fs::write(root.join("a/graph.db"), "").unwrap();
+        assert_eq!(pinned_path(&through_link).unwrap(), root.join("a/graph.db"));
+    }
 
     /// Rows a pre-#650 release left in `read_cache` are deleted by the next
     /// writable open, and a read-only open leaves the database unchanged.
