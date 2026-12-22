@@ -649,6 +649,9 @@ struct StreamedResolution {
     attempted_refs: Vec<AmbiguityRefKey>,
 }
 
+/// Set to `1` while the index holds a detached checkout that no branch names.
+pub(super) const UNNAMED_CHECKOUT_METADATA: &str = "unnamed_checkout";
+
 impl TokenSave {
     /// Builds `Doc` nodes and `Documents` edges for companion documentation.
     ///
@@ -1096,6 +1099,7 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.name_unnamed_index().await?;
         self.db
             .set_metadata(RESOLUTION_PENDING_METADATA, "0")
             .await?;
@@ -2533,6 +2537,7 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.name_unnamed_index().await?;
         if mark_resolution_pending {
             self.db
                 .set_metadata(RESOLUTION_PENDING_METADATA, "0")
@@ -2602,6 +2607,35 @@ impl TokenSave {
     /// Compatibility entry point for the former build-output exclusion warning.
     pub fn warn_tracked_ambiguous_excludes(&self) -> Option<String> {
         None
+    }
+
+    /// Whether the index began on a detached HEAD and no branch names it yet.
+    pub(super) async fn is_unnamed_index(&self) -> bool {
+        let unnamed = self.db.get_metadata(UNNAMED_CHECKOUT_METADATA).await;
+        matches!(unnamed, Ok(Some(value)) if value == "1")
+    }
+
+    /// Records the default branch for an index that began on a detached HEAD,
+    /// once a complete pass has indexed that branch. Tracking other branches
+    /// needs a named default to copy from.
+    ///
+    /// Reads the current checkout, not the one this handle was opened on: an
+    /// unnamed index follows the checkout, also through a handle kept open.
+    async fn name_unnamed_index(&self) -> Result<()> {
+        if !self.is_unnamed_index().await {
+            return Ok(());
+        }
+        let Some(active) = crate::branch::current_branch(&self.project_root) else {
+            return Ok(());
+        };
+        if crate::branch::detect_default_branch(&self.project_root).as_ref() != Some(&active) {
+            return Ok(());
+        }
+        let dir = get_tokensave_dir(&self.project_root);
+        if branch_meta::load_branch_meta(&dir).is_none() {
+            branch_meta::save_branch_meta(&dir, &branch_meta::BranchMeta::new(&active))?;
+        }
+        self.db.set_metadata(UNNAMED_CHECKOUT_METADATA, "0").await
     }
 
     /// Advances `last_synced_at` on the branch this handle serves.

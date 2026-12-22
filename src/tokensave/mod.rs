@@ -205,13 +205,17 @@ impl TokenSave {
         let db_path = get_tokensave_dir(project_root).join("tokensave.db");
         let (db, _migrated) = Database::initialize(&db_path).await?;
 
-        // Bootstrap branch metadata if we can detect a default branch
+        // Bootstrap branch metadata if a branch describes the indexed files. A
+        // detached HEAD away from the default branch gets a single unnamed
+        // index: metadata left by an earlier index would name it (#57).
         let active_branch = branch::current_branch(project_root);
-        let default_branch =
-            branch::detect_default_branch(project_root).or_else(|| active_branch.clone());
-        if let Some(ref default) = default_branch {
-            let meta = BranchMeta::new(default);
-            let _ = branch_meta::save_branch_meta(&get_tokensave_dir(project_root), &meta);
+        let tokensave_dir = get_tokensave_dir(project_root);
+        if let Some(name) = branch::initial_index_branch(project_root) {
+            let _ = branch_meta::save_branch_meta(&tokensave_dir, &BranchMeta::new(&name));
+        } else if branch::detect_default_branch(project_root).is_some() {
+            branch_meta::remove_branch_meta(&tokensave_dir)?;
+            db.set_metadata(indexing::UNNAMED_CHECKOUT_METADATA, "1")
+                .await?;
         }
 
         Ok(Self {
@@ -618,7 +622,11 @@ impl TokenSave {
             return (
                 default_branch_db,
                 Some(meta.default_branch.clone()),
-                Some("detached HEAD — using default branch index".to_string()),
+                Some(format!(
+                    "detached HEAD — serving from the index of default branch '{}', which may \
+                     not match the checked-out commit",
+                    meta.default_branch
+                )),
             );
         };
 
