@@ -899,12 +899,16 @@ impl<'a> ReferenceResolver<'a> {
 }
 
 /// A declaration between a member and the type that owns its calls: the
-/// method declaring a local or anonymous class, or an enum constant with a
-/// body.
+/// method, initializer or field declaring a local or anonymous class, or an
+/// enum constant with a body.
 fn is_java_scope_member(kind: &NodeKind) -> bool {
     matches!(
         kind,
-        NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock | NodeKind::EnumVariant
+        NodeKind::Method
+            | NodeKind::Constructor
+            | NodeKind::InitBlock
+            | NodeKind::Field
+            | NodeKind::EnumVariant
     )
 }
 

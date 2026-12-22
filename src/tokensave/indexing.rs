@@ -11,7 +11,7 @@ const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
-const JAVA_CALL_EVIDENCE_REVISION: &str = "5";
+const JAVA_CALL_EVIDENCE_REVISION: &str = "6";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {

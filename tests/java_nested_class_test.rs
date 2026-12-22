@@ -1,5 +1,5 @@
-//! Regression tests for Java classes declared inside method bodies: local
-//! classes and anonymous classes (tokensave-dev/tokensave-cli#1437).
+//! Regression tests for local and anonymous classes in Java methods,
+//! constructors and initializers (tokensave-dev/tokensave-cli#1437 and #118).
 
 use std::fs;
 use tempfile::TempDir;
@@ -976,4 +976,364 @@ async fn java_same_line_local_class_ids_survive_a_forced_rebuild() {
         .expect("reopen fixture");
     ts.index_all().await.expect("force a rebuild");
     assert_eq!(assert_local_class_ids(&ts).await, initial);
+}
+
+#[tokio::test]
+async fn initializer_classes_own_their_calls_with_and_without_a_lambda() {
+    let source = r#"class C {
+    Object field = new Object() { void inField() { t(); } };
+    { Object o = new Object() { void inInstanceBlock() { t(); } }; }
+    static { Object o = new Object() { void inStaticBlock() { t(); } }; }
+    { class InInstanceBlock { void m() { t(); } } }
+    static { class InStaticBlock { void m() { t(); } } }
+    static void t() {}
+    { int noClass = 0; }
+}
+"#;
+    let (dir, ts) = index_source("C.java", source).await;
+    let mut expected = [
+        "field::<anonymous>::inField",
+        "<init>:2::<anonymous>::inInstanceBlock",
+        "<static_init>:3::<anonymous>::inStaticBlock",
+        "<init>:4::InInstanceBlock::m",
+        "<static_init>:5::InStaticBlock::m",
+    ]
+    .map(|suffix| format!("C.java::C::{suffix}"));
+    expected.sort();
+    for with_lambda in [false, true] {
+        if with_lambda {
+            let edited = source.replace("Object o =", "Runnable r = () -> {}; Object o =");
+            fs::write(dir.path().join("C.java"), edited).expect("add lambdas");
+            ts.sync().await.expect("sync changed initializers");
+        }
+        let mut callers = caller_names(&ts, "t").await;
+        callers.sort();
+        assert_eq!(callers, expected);
+        let nodes = ts.get_all_nodes().await.expect("indexed nodes");
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::InitBlock)
+                .count(),
+            4
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::InnerClass)
+                .count(),
+            5
+        );
+    }
+}
+
+#[tokio::test]
+async fn nested_initializer_classes_stay_with_their_own_field_or_block() {
+    let (_dir, ts) = index_source(
+        "Outer.java",
+        r#"class Outer {
+    Object first = new Object() {
+        Object child = new Object() { void inChild() { target(); } };
+        { class Local { void call() { target(); } } }
+    }, second = new Object() { void inSecond() { target(); } };
+    static void target() {}
+}"#,
+    )
+    .await;
+    let mut callers = caller_names(&ts, "target").await;
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            "Outer.java::Outer::first::<anonymous>::<init>:3::Local::call",
+            "Outer.java::Outer::first::<anonymous>::child::<anonymous>::inChild",
+            "Outer.java::Outer::second::<anonymous>::inSecond",
+        ]
+    );
+}
+
+#[test]
+fn anonymous_initializer_keeps_direct_calls_and_contains_local_classes() {
+    let result = JavaExtractor.extract(
+        "C.java",
+        r#"class C {
+    Object field = new Object() {
+        { setup(); class Worker { void run() { work(); } } }
+    };
+    void setup() {}
+    void work() {}
+}"#,
+    );
+    let outer = node_by_qualified_name(&result, "C.java::C::field::<anonymous>");
+    let block = node_by_qualified_name(&result, "C.java::C::field::<anonymous>::<init>:2");
+    let worker = node_by_qualified_name(&result, "C.java::C::field::<anonymous>::<init>:2::Worker");
+    assert!(contains(&result, outer, block));
+    assert!(contains(&result, block, worker));
+    assert!(owns_call(&result, outer, "setup"));
+    assert!(!owns_call(&result, block, "setup"));
+    assert!(!owns_call(&result, outer, "work"));
+}
+
+#[tokio::test]
+async fn qualified_outer_call_climbs_past_the_declaring_field() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    private void helper() {}
+    Object field = new Object() { void run() { C.this.helper(); } };
+}"#,
+    )
+    .await;
+    assert_eq!(
+        caller_names(&ts, "helper").await,
+        ["C.java::C::field::<anonymous>::run"]
+    );
+}
+
+#[test]
+fn initializer_with_a_class_keeps_its_local_enum() {
+    let result = JavaExtractor.extract(
+        "C.java",
+        "class C {\n    { enum E { A; void run() {} } class Local {} }\n}",
+    );
+    let block = node_by_qualified_name(&result, "C.java::C::<init>:1");
+    let local_enum = node_by_qualified_name(&result, "C.java::C::<init>:1::E");
+    assert!(contains(&result, block, local_enum));
+    node_by_qualified_name(&result, "C.java::C::<init>:1::E::run");
+    node_by_qualified_name(&result, "C.java::C::<init>:1::Local");
+}
+
+#[tokio::test]
+async fn local_enums_own_their_calls_in_every_enclosing_body() {
+    for (header, footer) in [("{", "}"), ("static {", "}"), ("void m() {", "}")] {
+        let source = format!(
+            r#"class C {{
+    static void outer() {{}}
+    {header}
+        enum E {{
+            A;
+            void hit() {{}}
+            Runnable viaLambda = () -> C.outer();
+            Runnable viaClass = new Runnable() {{ public void run() {{ hit(); }} }};
+        }}
+        class Local {{}}
+    {footer}
+}}
+"#
+        );
+        let (_dir, ts) = index_source("C.java", &source).await;
+        let outer = caller_names(&ts, "outer").await;
+        assert_eq!(outer.len(), 1, "{header} {outer:?}");
+        assert!(outer[0].ends_with("::E::viaLambda"), "{header} {outer:?}");
+        let hit = caller_names(&ts, "hit").await;
+        assert_eq!(hit.len(), 1, "{header} {hit:?}");
+        assert!(
+            hit[0].ends_with("::E::viaClass::<anonymous>::run"),
+            "{header} {hit:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_class_in_an_initializer_resolves_overloads_through_this() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    {
+        class Local {
+            void hit(int x) {}
+            void hit(boolean x) {}
+            void run() { this.hit(1); }
+        }
+    }
+}"#,
+    )
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    for (signature, expected) in [("hit(int x)", 1), ("hit(boolean x)", 0)] {
+        let target = nodes
+            .iter()
+            .find(|n| {
+                n.signature
+                    .as_deref()
+                    .is_some_and(|s| s.contains(signature))
+            })
+            .expect("overload");
+        let callers = ts.get_callers(&target.id, 1).await.expect("callers");
+        assert_eq!(callers.len(), expected, "{signature}");
+    }
+}
+
+#[tokio::test]
+async fn local_enum_keeps_a_member_enum_on_the_same_line() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        "class C { enum E { MEMBER } void f() { enum E { LOCAL } } }",
+    )
+    .await;
+    let mut enums: Vec<_> = ts
+        .get_all_nodes()
+        .await
+        .expect("nodes")
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Enum)
+        .map(|n| n.qualified_name)
+        .collect();
+    enums.sort();
+    assert_eq!(enums, ["C.java::C::E", "C.java::C::f::E"]);
+}
+
+#[tokio::test]
+async fn initializer_with_a_class_keeps_local_record_calls() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    static void target() {}
+    { record R() { void run() { C.target(); } } class Local {} }
+}"#,
+    )
+    .await;
+    let callers = caller_names(&ts, "target").await;
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert!(callers[0].ends_with("::run"), "{callers:?}");
+}
+
+#[tokio::test]
+async fn local_types_keep_the_calls_that_no_member_of_theirs_owns() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    static int value() { return 1; }
+    static void target() {}
+    void f() {
+        interface I { Runnable R = () -> C.target(); }
+        enum E { A(C.value()); E(int n) {} }
+    }
+}"#,
+    )
+    .await;
+    assert_eq!(caller_names(&ts, "target").await, ["C.java::C::f"]);
+    assert_eq!(caller_names(&ts, "value").await, ["C.java::C::f"]);
+}
+
+#[tokio::test]
+async fn record_methods_in_an_initializer_with_a_class_reach_each_other() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    { record R() { void hit() {} void run() { this.hit(); } } class Local {} }
+}"#,
+    )
+    .await;
+    assert_eq!(caller_names(&ts, "hit").await, ["C.java::C::run"]);
+}
+
+#[tokio::test]
+async fn enum_constant_body_call_does_not_bind_to_an_enum_overload() {
+    let (_dir, ts) = index_source(
+        "E.java",
+        r#"class Host {
+    void f() {
+        class Local {
+            enum E {
+                A { void hit(int x) {} void run() { this.hit(1); } };
+                void hit(long x) {}
+                void hit(boolean x) {}
+            }
+        }
+    }
+}"#,
+    )
+    .await;
+    for node in ts.get_all_nodes().await.expect("nodes") {
+        let signature = node.signature.as_deref().unwrap_or_default();
+        if node.name == "hit" && (signature.contains("long") || signature.contains("boolean")) {
+            let callers = ts.get_callers(&node.id, 1).await.expect("callers");
+            assert!(callers.is_empty(), "{signature}: {callers:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_enum_field_initializers_and_constant_arguments_keep_their_members() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    static int size() { return 1; }
+    static void lazy() {}
+    static void target() {}
+    void f() {
+        enum Mode {
+            SAVE(new Runnable() { public void run() { C.target(); } });
+            final int size = C.size();
+            final Runnable later = () -> C.lazy();
+            Mode(Runnable action) {}
+        }
+    }
+}"#,
+    )
+    .await;
+    assert_eq!(caller_names(&ts, "size").await, ["C.java::C::f"]);
+    let lazy = caller_names(&ts, "lazy").await;
+    assert_eq!(lazy.len(), 1, "{lazy:?}");
+    assert!(lazy[0].ends_with("::Mode::later"), "{lazy:?}");
+    let callers = caller_names(&ts, "target").await;
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert!(callers[0].ends_with("::run"), "{callers:?}");
+}
+
+#[tokio::test]
+async fn local_enum_initializer_blocks_keep_their_eager_calls() {
+    let (_dir, ts) = index_source(
+        "Host.java",
+        r#"class Host {
+    static void register() {}
+    static void prepare() {}
+    static void later() {}
+    void install() {
+        enum Mode {
+            DEFAULT;
+            static { Host.register(); Runnable r = () -> Host.later(); }
+            { Host.prepare(); }
+        }
+    }
+}"#,
+    )
+    .await;
+    assert_eq!(
+        caller_names(&ts, "register").await,
+        ["Host.java::Host::install"]
+    );
+    assert_eq!(
+        caller_names(&ts, "prepare").await,
+        ["Host.java::Host::install"]
+    );
+    let later = caller_names(&ts, "later").await;
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert!(later[0].contains("::Mode::<static_init>"), "{later:?}");
+}
+
+#[tokio::test]
+async fn local_interface_constant_keeps_its_anonymous_class() {
+    let (_dir, ts) = index_source(
+        "Host.java",
+        r#"class Base { public void run() {} }
+class Host {
+    void install() {
+        interface Defaults { Base TASK = new Base() { public void run() { super.run(); } }; }
+    }
+}"#,
+    )
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let base = nodes
+        .iter()
+        .find(|n| n.qualified_name == "Host.java::Base::run")
+        .expect("Base.run");
+    let callers = ts.get_callers(&base.id, 1).await.expect("callers");
+    let callers: Vec<_> = callers.iter().map(|(n, _)| &n.qualified_name).collect();
+    assert_eq!(
+        callers,
+        ["Host.java::Host::install::Defaults::<anonymous>::run"]
+    );
 }
