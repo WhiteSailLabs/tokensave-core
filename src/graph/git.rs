@@ -12,6 +12,7 @@ use crate::errors::Result;
 /// Returns an empty map if git is not available or not a repo.
 pub async fn file_churn(project_root: &Path, days: u32) -> Result<HashMap<String, usize>> {
     let output = tokio::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args([
             "log",
             "--format=",
