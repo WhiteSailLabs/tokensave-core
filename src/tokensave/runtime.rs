@@ -117,13 +117,25 @@ impl BranchRuntime {
         let previous = lease.current.as_deref().unwrap_or(initial);
         // An index that began on a detached HEAD has no metadata yet, but its
         // project does use branches, so it follows the checkout too (#57).
-        if branch_meta::load_branch_meta(&get_tokensave_dir(root)).is_none()
-            && !previous.is_unnamed_index().await
-        {
+        let dir = get_tokensave_dir(root);
+        let meta = branch_meta::load_branch_meta(&dir);
+        let branch = branch::current_branch(root);
+        // Another process can name, track or re-create the index while this
+        // handle stays open, which moves the same checkout to another database.
+        let moved = match (&meta, branch.as_deref()) {
+            (None, _) => previous.serving_branch().is_some(),
+            (Some(meta), None) => previous.serving_branch() != Some(&meta.default_branch),
+            (Some(meta), Some(name)) => {
+                previous.serving_branch() != Some(name)
+                    && (previous.serving_branch().is_none()
+                        || branch::resolve_branch_db_path(&dir, name, meta)
+                            .is_some_and(|path| path.exists()))
+            }
+        };
+        if meta.is_none() && !moved && !previous.is_unnamed_index().await {
             return Ok(lease);
         }
-        let branch = branch::current_branch(root);
-        if branch.as_deref() == previous.active_branch() {
+        if branch.as_deref() == previous.active_branch() && !moved {
             if lease.current.is_some()
                 && previous.fallback_warning.is_none()
                 && current_timestamp().saturating_sub(previous.last_sync_timestamp().await) >= 30
@@ -754,6 +766,59 @@ mod tests {
         git(tmp.path(), &["checkout", "-b", "legacy"]);
         let runtime = BranchRuntime::isolated();
         assert!(!runtime.lease(&legacy).await.unwrap().is_switched());
+    }
+
+    async fn has(graph: &TokenSave, name: &str) -> bool {
+        let nodes = graph.get_all_nodes().await.unwrap();
+        nodes.iter().any(|n| n.name == name)
+    }
+
+    #[tokio::test]
+    async fn a_lease_follows_an_index_that_another_process_moved() {
+        let commit = |root: &Path, name: &str| {
+            std::fs::write(
+                root.join(format!("{name}.rs")),
+                format!("pub fn {name}() {{}}\n"),
+            )
+            .unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-m", name]);
+        };
+
+        // Another process re-creates the index on a detached commit.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        drop(project(root).await);
+        let default = branch::current_branch(root).unwrap();
+        git(root, &["checkout", "-b", "feature"]);
+        commit(root, "on_feature");
+        let session = open_isolated(root).await;
+        session.sync().await.unwrap();
+        assert_eq!(session.serving_branch(), Some("feature"));
+        git(root, &["checkout", "--detach", &default]);
+        commit(root, "pinned_only");
+        let other = TokenSave::init(root).await.unwrap();
+        other.index_all().await.unwrap();
+        drop(other);
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&session).await.unwrap();
+        assert!(has(lease.graph().unwrap(), "pinned_only").await);
+        drop(lease);
+        drop((runtime, session));
+
+        // Another process names the index and tracks the session's branch.
+        git(root, &["checkout", "feature"]);
+        let session = open_isolated(root).await;
+        session.sync().await.unwrap();
+        assert_eq!(session.serving_branch(), None);
+        git(root, &["checkout", &default]);
+        open_isolated(root).await.sync().await.unwrap();
+        git(root, &["checkout", "feature"]);
+        open_isolated(root).await.sync().await.unwrap();
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&session).await.unwrap();
+        assert_eq!(lease.graph().unwrap().serving_branch(), Some("feature"));
+        assert!(has(lease.graph().unwrap(), "on_feature").await);
     }
 
     #[tokio::test]
