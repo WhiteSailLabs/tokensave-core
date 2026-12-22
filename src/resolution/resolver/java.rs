@@ -399,9 +399,6 @@ impl<'a> ReferenceResolver<'a> {
                 .or_else(|| raw.rsplit_once('.'))
                 .map(|(ty, _)| (ty.to_string(), false))?,
         };
-        if self.java_type(owner, &ty).is_some() {
-            return None;
-        }
         // A field in scope obscures a Kotlin or Scala type too, even when the
         // field's own type is not indexed. The declared type of a value is
         // always a type.
@@ -415,6 +412,9 @@ impl<'a> ReferenceResolver<'a> {
             Some((node, field)) => (node, field.ty.clone()),
             None => (owner, ty),
         };
+        if self.java_type(owner, &ty).is_some() {
+            return None;
+        }
         let receiver = self.java_type_in_scope(owner, &ty, |node| {
             matches!(
                 node.kind,
@@ -714,8 +714,9 @@ impl<'a> ReferenceResolver<'a> {
                 format!("{}.{suffix}", import.name)
             }
         };
-        // A static import that names only an indexed field hides no type. One
-        // that names a type, or nothing indexed, still blocks the fallbacks.
+        // A static import that names only indexed Java fields or methods hides
+        // no type: those are looked up on their own. One that names anything
+        // else, or nothing indexed, still blocks the fallbacks.
         let mut imports = using
             .clone()
             .filter(|import| import.name.rsplit('.').next() == Some(head))
@@ -729,7 +730,10 @@ impl<'a> ReferenceResolver<'a> {
                         .peekable();
                     denoted.peek().is_none()
                         || denoted.any(|node| {
-                            self.java.types.contains_key(node.id.as_str()) || is_type(&node.kind)
+                            !matches!(
+                                node.kind,
+                                NodeKind::Field | NodeKind::Method | NodeKind::AbstractMethod
+                            )
                         })
                 }
             });
@@ -1027,25 +1031,6 @@ fn is_java_scope_member(kind: &NodeKind) -> bool {
     matches!(
         kind,
         NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock | NodeKind::EnumVariant
-    )
-}
-
-/// Whether `kind` is a type of any JVM language.
-fn is_type(kind: &NodeKind) -> bool {
-    matches!(
-        kind,
-        NodeKind::Class
-            | NodeKind::InnerClass
-            | NodeKind::Interface
-            | NodeKind::Enum
-            | NodeKind::Record
-            | NodeKind::Trait
-            | NodeKind::CaseClass
-            | NodeKind::DataClass
-            | NodeKind::SealedClass
-            | NodeKind::ScalaObject
-            | NodeKind::KotlinObject
-            | NodeKind::CompanionObject
     )
 }
 

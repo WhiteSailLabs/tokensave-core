@@ -811,3 +811,63 @@ async fn java_field_that_is_not_inherited_or_accessible_leaves_the_type_visible(
         ]
     );
 }
+
+#[tokio::test]
+async fn java_static_imported_enum_constant_hides_a_class_with_the_same_name() {
+    let edges = obscuring_edges(
+        &[
+            (
+                "p/Role.java",
+                "package p;\npublic enum Role { Client; public void runNow() {} }\n",
+            ),
+            (
+                "q/Client.java",
+                "package q;\npublic class Client { public static void runNow() {} }\n",
+            ),
+            (
+                "q/User.java",
+                "package q;\nimport static p.Role.Client;\nclass User {\n    \
+                 void execute() { Client.runNow(); }\n    \
+                 Runnable ref() { return Client::runNow; }\n}\n",
+            ),
+        ],
+        &["Client.java::Client::runNow"],
+    )
+    .await;
+    assert_eq!(edges, []);
+}
+
+#[tokio::test]
+async fn java_field_type_decides_between_java_and_kotlin_types() {
+    let edges = obscuring_edges(
+        &[
+            (
+                "base/Tool.java",
+                "package base;\npublic class Tool { public void runNow(int count) {} }\n",
+            ),
+            (
+                "base/Base.java",
+                "package base;\nimport kt.*;\npublic class Base { public Tool Slot; public Gear Wheel; }\n",
+            ),
+            (
+                "kt/Tool.kt",
+                "package kt\n\nclass Tool {\n    fun runNow() {}\n}\n",
+            ),
+            (
+                "kt/Gear.kt",
+                "package kt\n\nclass Gear {\n    fun turn() {}\n}\n",
+            ),
+            ("q/Wheel.java", "package q;\nclass Wheel {}\n"),
+            (
+                "q/User.java",
+                "package q;\npublic class User extends base.Base {\n    \
+                 void javaType() { Slot.runNow(); }\n    \
+                 void kotlinType() { Wheel.turn(); }\n}\n",
+            ),
+        ],
+        &["Tool.kt::Tool::runNow", "Gear.kt::Gear::turn"],
+    )
+    .await;
+    let sources: Vec<_> = edges.iter().map(|(source, _, _)| source.as_str()).collect();
+    assert_eq!(sources, ["kotlinType"]);
+}
