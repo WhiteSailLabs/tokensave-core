@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokensave_core::{branch, config, worktree};
 
+/// Set only for the helper process, so `--include-ignored` runs skip it.
+const HELPER_ENV: &str = "TOKENSAVE_TEST_STDIN_HELPER";
 const HELPER: &str = "helper_queries_git_while_stdin_is_read";
 /// Far above what a few Git queries need, and below the client timeouts that
 /// the hang ran into.
@@ -32,6 +34,9 @@ fn git(dir: &Path, args: &[&str]) {
 #[test]
 #[ignore = "started by git_queries_finish_while_the_host_reads_stdin"]
 fn helper_queries_git_while_stdin_is_read() {
+    if std::env::var_os(HELPER_ENV).is_none() {
+        return;
+    }
     let (reading, started) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         // The parent sends one byte, so the second read is the one that blocks.
@@ -72,6 +77,7 @@ fn git_queries_finish_while_the_host_reads_stdin() {
 
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args([HELPER, "--exact", "--ignored", "--nocapture"])
+        .env(HELPER_ENV, "1")
         .current_dir(dir.path())
         .stdin(Stdio::piped())
         .spawn()
