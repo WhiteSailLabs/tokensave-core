@@ -2,7 +2,7 @@
 //! run. A child that inherits that stdin can hang on Windows until the host's
 //! read returns (tokensave-dev/tokensave-mcp#78).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -32,8 +32,17 @@ fn git(dir: &Path, args: &[&str]) {
 #[test]
 #[ignore = "started by git_queries_finish_while_the_host_reads_stdin"]
 fn helper_queries_git_while_stdin_is_read() {
-    std::thread::spawn(|| std::io::stdin().read(&mut [0; 1]));
-    // Let the read block before the first child starts.
+    let (reading, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The parent sends one byte, so the second read is the one that blocks.
+        std::io::stdin()
+            .read_exact(&mut [0; 1])
+            .expect("first byte");
+        reading.send(()).expect("report the first read");
+        std::io::stdin().read(&mut [0; 1])
+    });
+    started.recv().expect("reader started");
+    // Only the step from the first read to the second is left to wait for.
     std::thread::sleep(Duration::from_millis(500));
 
     let root = std::env::current_dir().expect("working directory");
@@ -55,6 +64,11 @@ fn git_queries_finish_while_the_host_reads_stdin() {
         &["commit", "-q", "--allow-empty", "-m", "fixture"],
     );
     git(dir.path(), &["checkout", "-q", "--detach"]);
+    // A developer's global excludes may already cover `.tokensave/`.
+    git(
+        dir.path(),
+        &["config", "core.excludesFile", ".git/no-excludes"],
+    );
 
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args([HELPER, "--exact", "--ignored", "--nocapture"])
@@ -63,7 +77,8 @@ fn git_queries_finish_while_the_host_reads_stdin() {
         .spawn()
         .expect("start helper");
     // Taken so that it stays open, and the helper's read blocked, throughout.
-    let stdin = child.stdin.take();
+    let mut stdin = child.stdin.take().expect("helper stdin");
+    stdin.write_all(b"\n").expect("start the helper's reader");
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll helper") {
