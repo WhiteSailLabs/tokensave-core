@@ -2483,6 +2483,7 @@ impl Database {
     /// Deletes the `calls` edges that call sites may have produced, each site
     /// given as (caller id, line, callee bare name), so a re-resolution of
     /// every reference at those sites can write them afresh (#597).
+    /// Duplicate sites are ignored and direct edges retain their ownership.
     pub async fn delete_call_edges_at_sites(&self, sites: &[(String, u32, String)]) -> Result<()> {
         self.delete_call_edges_at_sites_counted(sites)
             .await
@@ -2498,31 +2499,32 @@ impl Database {
         if sites.is_empty() {
             return Ok(0);
         }
-        let _write_guard = self.lock_writes().await;
-        let scope = "kind = 'calls' AND source = ?1 AND line = ?2 AND resolved_by IS NOT NULL
-                     AND target IN (SELECT id FROM nodes WHERE name = ?3)";
-        let delete = format!("DELETE FROM edges WHERE also_direct = 0 AND {scope}");
-        let mut deleted = 0u64;
-        for (source, line, name) in sites {
-            clear_overlapping_resolution(
-                self.conn(),
-                scope,
-                params![source.as_str(), i64::from(*line), name.as_str()],
-            )
-            .await?;
-            let changed = self
-                .conn()
-                .execute(
-                    &delete,
-                    params![source.as_str(), i64::from(*line), name.as_str()],
+        let mut keys: Vec<_> = sites
+            .iter()
+            .map(|(source, line, name)| {
+                (
+                    source.as_str(),
+                    *line,
+                    EdgeKind::Calls.as_str(),
+                    name.as_str(),
                 )
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to delete call edges at a site: {e}"),
-                    operation: "delete_call_edges_at_sites".to_string(),
-                })?;
-            deleted = deleted.saturating_add(changed);
-        }
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let json = serde_json::to_string(&keys)?;
+        drop(keys);
+
+        let _write_guard = self.lock_writes().await;
+        let conn = self.isolated_writer().await?;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        clear_overlapping_resolution(&tx, RESOLVED_EDGES_FOR_KEYS, params![json.as_str()]).await?;
+        let deleted = tx
+            .execute(&delete_resolved_edges_for_keys_sql(), params![json])
+            .await?;
+        tx.commit().await?;
         Ok(deleted)
     }
 }
@@ -2872,6 +2874,80 @@ mod invalidation_tests {
         .await
         .unwrap();
         assert_eq!(edges(&db).await, before);
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_clear_only_matching_resolver_ownership() {
+        let (_dir, db) = fixture().await;
+        db.conn()
+            .execute("UPDATE edges SET also_direct = 1 WHERE target = 'run2'", ())
+            .await
+            .unwrap();
+        let mut expected = edges(&db).await;
+        expected.retain(|edge| *edge != row("c", "run1", "calls", 3));
+        let site = ("c".into(), 3, "run".into());
+        let sites = [site.clone(), ("c".into(), 3, "missing".into()), site];
+
+        assert_eq!(
+            db.delete_call_edges_at_sites_counted(&sites).await.unwrap(),
+            1
+        );
+        assert_eq!(edges(&db).await, expected);
+        let mut rows = db
+            .conn()
+            .query(
+                "SELECT resolved_by, also_direct FROM edges WHERE target = 'run2'",
+                (),
+            )
+            .await
+            .unwrap();
+        let overlap = rows.next().await.unwrap().unwrap();
+        assert_eq!(overlap.get::<Option<i64>>(0).unwrap(), None);
+        assert_eq!(overlap.get::<i64>(1).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_restore_direct_ownership_if_delete_fails() {
+        let (_dir, db) = fixture().await;
+        db.conn()
+            .execute("UPDATE edges SET also_direct = 1 WHERE target = 'run2'", ())
+            .await
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_stale_call_delete BEFORE DELETE ON edges
+                 BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
+            )
+            .await
+            .unwrap();
+        let before = edges(&db).await;
+        let sites = [("c".into(), 3, "run".into())];
+        assert!(db.delete_call_edges_at_sites(&sites).await.is_err());
+        assert_eq!(edges(&db).await, before);
+        let mut rows = db
+            .conn()
+            .query(
+                "SELECT resolved_by, also_direct FROM edges WHERE target = 'run2'",
+                (),
+            )
+            .await
+            .unwrap();
+        let overlap = rows.next().await.unwrap().unwrap();
+        assert_eq!(
+            overlap.get::<i64>(0).unwrap(),
+            ResolvedBy::ExactMatch.code()
+        );
+        assert_eq!(overlap.get::<i64>(1).unwrap(), 1);
+        drop(rows);
+
+        db.conn()
+            .execute("DROP TRIGGER reject_stale_call_delete", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.delete_call_edges_at_sites_counted(&sites).await.unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
