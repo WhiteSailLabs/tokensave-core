@@ -469,3 +469,405 @@ async fn java_deferred_kind_round_trips_through_serde_and_the_index() {
     ts.index_all().await.expect("force rebuild");
     assert_persisted(incoming(&ts, target).await);
 }
+
+/// Index `files` and list the calls and uses that reach `targets`, as
+/// sorted (source name, edge kind, target qualified name) triples.
+async fn obscuring_edges(
+    files: &[(&str, &str)],
+    targets: &[&str],
+) -> Vec<(String, &'static str, String)> {
+    let dir = TempDir::new().expect("create fixture directory");
+    for (path, source) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("fixture parent")).expect("create package");
+        fs::write(path, source).expect("write fixture");
+    }
+    let ts = TokenSave::init(dir.path()).await.expect("init project");
+    ts.sync().await.expect("sync project");
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+
+    let mut edges = Vec::new();
+    for target in targets {
+        let target = find(&nodes, target);
+        for edge in incoming(&ts, target).await {
+            if matches!(edge.kind, EdgeKind::Calls | EdgeKind::Uses) {
+                let source = nodes
+                    .iter()
+                    .find(|node| node.id == edge.source)
+                    .expect("edge source");
+                edges.push((
+                    source.name.clone(),
+                    edge.kind.as_str(),
+                    target.qualified_name.clone(),
+                ));
+            }
+        }
+    }
+    edges.sort();
+    edges
+}
+
+#[tokio::test]
+async fn java_field_obscures_a_type_with_the_same_name() {
+    let edges = obscuring_edges(
+        &[(
+            "Example.java",
+            r#"import java.util.function.Supplier;
+class Parent { static final Work Slot = new Work(); }
+class Child extends Parent {
+    void viaCall() { Slot.runNow(); }
+    Runnable viaReference() { return Slot::runNow; }
+    Supplier<Slot> viaConstructor() { return Slot::new; }
+    void viaStaticTarget() { Slot.runStatic(); }
+    void viaDotted() { Slot.Inner.runNested(); }
+}
+class OuterBase { Work Slot; }
+class Outer extends OuterBase {
+    class Nested { void viaEnclosing() { Slot.runNow(); } }
+}
+class BrokenBase { Gone Slot; }
+class Broken extends BrokenBase {
+    void viaUnresolvedType() { Slot.runNow(); }
+}
+class Slot {
+    static void runNow() {}
+    static void runStatic() {}
+    static class Inner { static void runNested() {} }
+}
+class Work { void runNow() {} static void runStatic() {} Part Inner = new Part(); }
+class Part { void runNested() {} }
+"#,
+        )],
+        &[
+            "::Work::runNow",
+            "::Work::runStatic",
+            "::Part::runNested",
+            "::Slot::runNow",
+            "::Slot::runStatic",
+            "::Slot::Inner::runNested",
+            "Example.java::Slot",
+        ],
+    )
+    .await;
+    let edge = |source: &str, kind, target: &str| {
+        (source.to_string(), kind, format!("Example.java::{target}"))
+    };
+    assert_eq!(
+        edges,
+        [
+            edge("viaCall", "calls", "Work::runNow"),
+            edge("viaConstructor", "uses", "Slot"),
+            edge("viaDotted", "calls", "Part::runNested"),
+            edge("viaEnclosing", "calls", "Work::runNow"),
+            edge("viaReference", "uses", "Work::runNow"),
+            edge("viaStaticTarget", "calls", "Work::runStatic"),
+        ]
+    );
+}
+
+/// `import static` spellings that bring the field `p.Holder.Slot` into scope.
+const STATIC_FIELD_IMPORTS: [&str; 3] = [
+    "import static p.Holder.Slot;",
+    "import  static p.Holder.Slot;",
+    "import static p.Holder.*;",
+];
+
+#[tokio::test]
+async fn java_static_imported_field_obscures_a_type_with_the_same_name() {
+    for import in STATIC_FIELD_IMPORTS {
+        let user = format!(
+            "package q;\n{import}\nimport java.util.function.Supplier;\nclass User {{\n    \
+             void viaStaticImport() {{ Slot.runNow(); }}\n    \
+             Supplier<Slot> viaConstructor() {{ return Slot::new; }}\n}}\n"
+        );
+        let edges = obscuring_edges(
+            &[
+                (
+                    "p/Holder.java",
+                    "package p;\npublic class Holder { public static final Tool Slot = new Tool(); }\n",
+                ),
+                (
+                    "p/Tool.java",
+                    "package p;\npublic class Tool { public void runNow() {} }\n",
+                ),
+                ("q/User.java", &user),
+                (
+                    "q/Slot.java",
+                    "package q;\nclass Slot { static void runNow() {} }\n",
+                ),
+            ],
+            &["::Tool::runNow", "Slot.java::Slot::runNow", "Slot.java::Slot"],
+        )
+        .await;
+        let edge =
+            |source: &str, kind, target: &str| (source.to_string(), kind, target.to_string());
+        assert_eq!(
+            edges,
+            [
+                edge("viaConstructor", "uses", "q/Slot.java::Slot"),
+                edge("viaStaticImport", "calls", "p/Tool.java::Tool::runNow"),
+            ],
+            "{import}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn java_field_of_an_unindexed_type_obscures_a_kotlin_class() {
+    let edges = obscuring_edges(
+        &[
+            (
+                "q/User.java",
+                "package q;\nclass Base { Gone Slot; }\nclass User extends Base {\n    \
+                 void viaField() { Slot.runNow(); }\n    \
+                 void viaValue(Slot slot) { slot.runNow(); }\n}\n\
+                 class KotlinBase { q.Slot Slot; }\nclass Child extends KotlinBase {\n    \
+                 void viaKotlinField() { Slot.runNow(); }\n}\nclass Plain {\n    \
+                 void viaType() { Slot.runNow(); }\n}\n",
+            ),
+            (
+                "q/Slot.kt",
+                "package q\n\nclass Slot {\n    fun runNow() {}\n}\n",
+            ),
+        ],
+        &["Slot.kt::Slot::runNow"],
+    )
+    .await;
+    let sources: Vec<_> = edges.iter().map(|(source, _, _)| source.as_str()).collect();
+    assert_eq!(sources, ["viaKotlinField", "viaType", "viaValue"]);
+}
+
+#[tokio::test]
+async fn java_static_import_brings_in_only_static_fields() {
+    for (imports, target) in [
+        ("import static p.Instance.*;", "q/Slot.java::Slot::runNow"),
+        (
+            "import static p.Methods.Slot;\nimport static p.Fields.*;",
+            "p/Tool.java::Tool::runNow",
+        ),
+    ] {
+        let user =
+            format!("package q;\n{imports}\nclass User {{ void call() {{ Slot.runNow(); }} }}\n");
+        let edges = obscuring_edges(
+            &[
+                (
+                    "p/Instance.java",
+                    "package p;\npublic class Instance { public Tool Slot; }\n",
+                ),
+                (
+                    "p/Methods.java",
+                    "package p;\npublic class Methods { public static void Slot() {} }\n",
+                ),
+                (
+                    "p/Fields.java",
+                    "package p;\npublic class Fields { public static Tool Slot; }\n",
+                ),
+                (
+                    "p/Tool.java",
+                    "package p;\npublic class Tool { public void runNow() {} }\n",
+                ),
+                ("q/User.java", &user),
+                (
+                    "q/Slot.java",
+                    "package q;\nclass Slot { static void runNow() {} }\n",
+                ),
+            ],
+            &["::Tool::runNow", "Slot.java::Slot::runNow"],
+        )
+        .await;
+        assert_eq!(
+            edges,
+            [("call".to_string(), "calls", target.to_string())],
+            "{imports}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn java_field_does_not_replace_a_name_that_is_not_a_field_in_scope() {
+    let edges = obscuring_edges(
+        &[
+            (
+                "p/Hidden.java",
+                "package p;\npublic class Hidden { protected static Tool Slot; }\n",
+            ),
+            (
+                "p/Constant.java",
+                "package p;\npublic interface Constant { Tool Slot = new Tool(); }\n",
+            ),
+            (
+                "p/Shown.java",
+                "package p;\npublic class Shown { public static Tool slot; }\n",
+            ),
+            (
+                "p/Tool.java",
+                "package p;\npublic class Tool { public void runNow() {} }\n",
+            ),
+            (
+                "q/Slot.java",
+                "package q;\nclass Slot<T> { static void runNow() {} }\n",
+            ),
+            (
+                "q/Typed.java",
+                "package q;\nimport p.Tool;\nclass Typed {\n    Tool Slot;\n    \
+                 Runnable typed() { return Slot<String>::runNow; }\n}\n",
+            ),
+            (
+                "q/Inaccessible.java",
+                "package q;\nimport static p.Hidden.*;\nclass Inaccessible {\n    \
+                 void inaccessible() { Slot.runNow(); }\n}\n",
+            ),
+            (
+                "q/Interface.java",
+                "package q;\nimport static p.Constant.Slot;\nclass Interface {\n    \
+                 void constant() { Slot.runNow(); }\n}\n",
+            ),
+            (
+                "q/This.java",
+                "package q;\nimport static p.Shown.slot;\nclass This extends Gone {\n    \
+                 void explicitThis() { this.slot.runNow(); }\n}\n",
+            ),
+        ],
+        &["::Tool::runNow", "Slot.java::Slot::runNow"],
+    )
+    .await;
+    let edge = |source: &str, kind| {
+        (
+            source.to_string(),
+            kind,
+            "q/Slot.java::Slot::runNow".to_string(),
+        )
+    };
+    assert_eq!(
+        edges,
+        [edge("inaccessible", "calls"), edge("typed", "uses")]
+    );
+}
+
+#[tokio::test]
+async fn java_field_that_is_not_inherited_or_accessible_leaves_the_type_visible() {
+    let edges = obscuring_edges(
+        &[
+            ("p/Base.java", "package p;\npublic class Base { Tool Slot; }\n"),
+            (
+                "q/Middle.java",
+                "package q;\npublic class Middle extends p.Base {}\n",
+            ),
+            (
+                "p/Child.java",
+                "package p;\nclass Child extends q.Middle {\n    void acrossPackages() { Slot.runNow(); }\n}\n",
+            ),
+            (
+                "p/Slot.java",
+                "package p;\npublic class Slot { public static void runNow() {} }\n",
+            ),
+            (
+                "p/Tool.java",
+                "package p;\npublic class Tool { public void runNow() {} }\n",
+            ),
+            (
+                "p/Holder.java",
+                "package p;\npublic class Holder {\n    @Deprecated(since = \"public preview\") protected static Tool Mark;\n}\n",
+            ),
+            (
+                "r/Mark.java",
+                "package r;\nclass Mark { static void runNow() {} }\n",
+            ),
+            (
+                "r/User.java",
+                "package r;\nimport static p.Holder.*;\nclass User { void annotated() { Mark.runNow(); } }\n",
+            ),
+            (
+                "p/Both.java",
+                "package p;\npublic class Both {\n    public static int Pair;\n    public static class Pair extends PairBase {}\n}\n",
+            ),
+            (
+                "p/PairBase.java",
+                "package p;\npublic class PairBase { public static class Inner {} }\n",
+            ),
+            (
+                "s/Pair.java",
+                "package s;\nclass Pair { static class Inner {} }\n",
+            ),
+            (
+                "s/User.java",
+                "package s;\nimport static p.Both.Pair;\nclass User { Object both() { return (Runnable) Pair.Inner::new; } }\n",
+            ),
+        ],
+        &[
+            "::Tool::runNow",
+            "Slot.java::Slot::runNow",
+            "Mark.java::Mark::runNow",
+            "s/Pair.java::Pair::Inner",
+        ],
+    )
+    .await;
+    let edge = |source: &str, target: &str| (source.to_string(), "calls", target.to_string());
+    assert_eq!(
+        edges,
+        [
+            edge("acrossPackages", "p/Slot.java::Slot::runNow"),
+            edge("annotated", "r/Mark.java::Mark::runNow"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn java_static_imported_enum_constant_hides_a_class_with_the_same_name() {
+    let edges = obscuring_edges(
+        &[
+            (
+                "p/Role.java",
+                "package p;\npublic enum Role { Client; public void runNow() {} }\n",
+            ),
+            (
+                "q/Client.java",
+                "package q;\npublic class Client { public static void runNow() {} }\n",
+            ),
+            (
+                "q/User.java",
+                "package q;\nimport static p.Role.Client;\nclass User {\n    \
+                 void execute() { Client.runNow(); }\n    \
+                 Runnable ref() { return Client::runNow; }\n}\n",
+            ),
+        ],
+        &["Client.java::Client::runNow"],
+    )
+    .await;
+    assert_eq!(edges, []);
+}
+
+#[tokio::test]
+async fn java_field_type_decides_between_java_and_kotlin_types() {
+    let edges = obscuring_edges(
+        &[
+            (
+                "base/Tool.java",
+                "package base;\npublic class Tool { public void runNow(int count) {} }\n",
+            ),
+            (
+                "base/Base.java",
+                "package base;\nimport kt.*;\npublic class Base { public Tool Slot; public Gear Wheel; }\n",
+            ),
+            (
+                "kt/Tool.kt",
+                "package kt\n\nclass Tool {\n    fun runNow() {}\n}\n",
+            ),
+            (
+                "kt/Gear.kt",
+                "package kt\n\nclass Gear {\n    fun turn() {}\n}\n",
+            ),
+            ("q/Wheel.java", "package q;\nclass Wheel {}\n"),
+            (
+                "q/User.java",
+                "package q;\npublic class User extends base.Base {\n    \
+                 void javaType() { Slot.runNow(); }\n    \
+                 void kotlinType() { Wheel.turn(); }\n}\n",
+            ),
+        ],
+        &["Tool.kt::Tool::runNow", "Gear.kt::Gear::turn"],
+    )
+    .await;
+    let sources: Vec<_> = edges.iter().map(|(source, _, _)| source.as_str()).collect();
+    assert_eq!(sources, ["kotlinType"]);
+}

@@ -1102,7 +1102,10 @@ impl Database {
     /// Java type and method signatures supply superclass and interface names,
     /// overload parameter lists, and the return type of chained calls. A Java
     /// field stores its whole declaration, initializer included; each row
-    /// keeps only the named declarator's type and private modifier for resolution.
+    /// keeps only the named declarator's type and its private and static
+    /// modifiers for resolution.
+    /// A Java `import static` keeps its signature so the resolver can tell it
+    /// from a type import with the same name.
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1128,6 +1131,9 @@ impl Database {
                                            'method', 'abstract_method')
                          THEN signature
                          WHEN file_path LIKE '%.java' AND kind = 'field'
+                         THEN signature
+                         WHEN file_path LIKE '%.java' AND kind = 'use'
+                              AND signature LIKE 'import%static%'
                          THEN signature END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
