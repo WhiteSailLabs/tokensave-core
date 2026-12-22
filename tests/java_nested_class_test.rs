@@ -1073,3 +1073,32 @@ fn anonymous_initializer_keeps_direct_calls_and_contains_local_classes() {
     assert!(!owns_call(&result, block, "setup"));
     assert!(!owns_call(&result, outer, "work"));
 }
+
+#[tokio::test]
+async fn qualified_outer_call_climbs_past_the_declaring_field() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    private void helper() {}
+    Object field = new Object() { void run() { C.this.helper(); } };
+}"#,
+    )
+    .await;
+    assert_eq!(
+        caller_names(&ts, "helper").await,
+        ["C.java::C::field::<anonymous>::run"]
+    );
+}
+
+#[test]
+fn initializer_with_a_class_keeps_its_local_enum() {
+    let result = JavaExtractor.extract(
+        "C.java",
+        "class C {\n    { enum E { A; void run() {} } class Local {} }\n}",
+    );
+    let block = node_by_qualified_name(&result, "C.java::C::<init>:1");
+    let local_enum = node_by_qualified_name(&result, "C.java::C::<init>:1::E");
+    assert!(contains(&result, block, local_enum));
+    node_by_qualified_name(&result, "C.java::C::<init>:1::E::run");
+    node_by_qualified_name(&result, "C.java::C::<init>:1::Local");
+}

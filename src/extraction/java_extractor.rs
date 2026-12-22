@@ -466,6 +466,15 @@ impl JavaExtractor {
                         });
                     });
                 }
+                // The generic walk indexed these in instance blocks; keep them
+                // when the block also declares a class.
+                "enum_declaration" | "interface_declaration"
+                    if owner_name.starts_with("<init>") =>
+                {
+                    Self::with_owner(state, owner_name, owner_id, |state| {
+                        Self::visit_node(state, child);
+                    });
+                }
                 "class_body" if node.kind() == "object_creation_expression" => {
                     Self::with_owner(state, owner_name, owner_id, |state| {
                         Self::visit_anonymous_class(state, node, child);
