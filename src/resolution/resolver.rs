@@ -865,7 +865,21 @@ impl<'a> ReferenceResolver<'a> {
         let mut java = java::JavaIndex::default();
         let mut rust_imports = rust_modules::RustImports::default();
 
-        for node in all_nodes {
+        // Several lookups take the first of equally good candidates, so index
+        // the nodes in source order. Database order changes when an edited
+        // file's rows are replaced, and the same source would then resolve
+        // differently after a sync than in a fresh index.
+        let mut ordered: Vec<&'a Node> = all_nodes.iter().collect();
+        ordered.sort_by(|a, b| {
+            (&a.file_path, a.start_line, a.start_column, &a.id).cmp(&(
+                &b.file_path,
+                b.start_line,
+                b.start_column,
+                &b.id,
+            ))
+        });
+
+        for node in ordered {
             java.insert(node);
             rust_imports.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
