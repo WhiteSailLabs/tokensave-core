@@ -136,8 +136,9 @@ where
     }
 }
 
-/// `path` made absolute, so that a connection opened later reaches the same
-/// file after the process changes its working directory. `SQLite`'s own names
+/// `path` made absolute with its symlinks followed, so that a connection opened
+/// later reaches the same file after the process changes its working directory
+/// or a link is pointed elsewhere. `SQLite`'s own names
 /// (`:memory:`, `file:` URIs and the empty name) are kept.
 fn pinned_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let sqlite_name = path
@@ -146,7 +147,21 @@ fn pinned_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
     if sqlite_name {
         return Ok(path.to_path_buf());
     }
-    std::path::absolute(path)
+    let path = std::path::absolute(path)?;
+    // Windows returns `\\?\` paths, which not every consumer accepts.
+    if cfg!(windows) {
+        return Ok(path);
+    }
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
+    // A database about to be created: only its directory exists.
+    Ok(match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .map_or_else(|_| path.clone(), |parent| parent.join(name)),
+        _ => path,
+    })
 }
 
 impl Database {
@@ -730,10 +745,27 @@ mod tests {
     #[test]
     fn database_paths_are_pinned_to_the_opening_directory() {
         let pinned = pinned_path(Path::new("graph.db")).unwrap();
-        assert_eq!(pinned, std::env::current_dir().unwrap().join("graph.db"));
+        let here = std::env::current_dir().unwrap();
+        #[cfg(not(windows))]
+        let here = here.canonicalize().unwrap();
+        assert_eq!(pinned, here.join("graph.db"));
         for name in [":memory:", "", "file:graph.db?mode=ro"] {
             assert_eq!(pinned_path(Path::new(name)).unwrap(), Path::new(name));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_paths_follow_symlinks_when_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("current")).unwrap();
+        let through_link = root.join("current/graph.db");
+        // Before and after the file exists.
+        assert_eq!(pinned_path(&through_link).unwrap(), root.join("a/graph.db"));
+        std::fs::write(root.join("a/graph.db"), "").unwrap();
+        assert_eq!(pinned_path(&through_link).unwrap(), root.join("a/graph.db"));
     }
 
     /// Rows a pre-#650 release left in `read_cache` are deleted by the next
