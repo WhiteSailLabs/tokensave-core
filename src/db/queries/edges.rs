@@ -25,6 +25,9 @@ fn delete_resolved_edges_for_keys_sql() -> String {
     format!("DELETE FROM edges WHERE also_direct = 0 AND {RESOLVED_EDGES_FOR_KEYS}")
 }
 
+/// `SQLite`'s default limit for one bound value.
+const SQLITE_MAX_VALUE_BYTES: usize = 1_000_000_000;
+
 /// Key text bound in one statement. `SQLite` refuses values over 1 GB, and JSON
 /// escaping can make a string six times longer.
 const SITE_KEY_BATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -2555,6 +2558,14 @@ impl Database {
         let mut deleted = 0u64;
         for batch in site_key_batches(&keys, SITE_KEY_BATCH_BYTES) {
             let json = serde_json::to_string(batch)?;
+            // Only a single huge name can still exceed the limit. The binding
+            // would become NULL and match nothing, so fail instead.
+            if json.len() > SQLITE_MAX_VALUE_BYTES {
+                return Err(TokenSaveError::Database {
+                    message: "a call site name is too long to invalidate".to_string(),
+                    operation: "delete_call_edges_at_sites".to_string(),
+                });
+            }
             clear_overlapping_resolution(&tx, RESOLVED_EDGES_FOR_KEYS, params![json.as_str()])
                 .await?;
             deleted = deleted.saturating_add(tx.execute(&delete, params![json]).await?);
