@@ -619,7 +619,8 @@ async fn java_field_of_an_unindexed_type_obscures_a_kotlin_class() {
             (
                 "q/User.java",
                 "package q;\nclass Base { Gone Slot; }\nclass User extends Base {\n    \
-                 void viaField() { Slot.runNow(); }\n}\nclass Plain {\n    \
+                 void viaField() { Slot.runNow(); }\n    \
+                 void viaValue(Slot slot) { slot.runNow(); }\n}\nclass Plain {\n    \
                  void viaType() { Slot.runNow(); }\n}\n",
             ),
             (
@@ -631,5 +632,51 @@ async fn java_field_of_an_unindexed_type_obscures_a_kotlin_class() {
     )
     .await;
     let sources: Vec<_> = edges.iter().map(|(source, _, _)| source.as_str()).collect();
-    assert_eq!(sources, ["viaType"]);
+    assert_eq!(sources, ["viaType", "viaValue"]);
+}
+
+#[tokio::test]
+async fn java_static_import_brings_in_only_static_fields() {
+    for (imports, target) in [
+        ("import static p.Instance.*;", "q/Slot.java::Slot::runNow"),
+        (
+            "import static p.Methods.Slot;\nimport static p.Fields.*;",
+            "p/Tool.java::Tool::runNow",
+        ),
+    ] {
+        let user =
+            format!("package q;\n{imports}\nclass User {{ void call() {{ Slot.runNow(); }} }}\n");
+        let edges = obscuring_edges(
+            &[
+                (
+                    "p/Instance.java",
+                    "package p;\npublic class Instance { public Tool Slot; }\n",
+                ),
+                (
+                    "p/Methods.java",
+                    "package p;\npublic class Methods { public static void Slot() {} }\n",
+                ),
+                (
+                    "p/Fields.java",
+                    "package p;\npublic class Fields { public static Tool Slot; }\n",
+                ),
+                (
+                    "p/Tool.java",
+                    "package p;\npublic class Tool { public void runNow() {} }\n",
+                ),
+                ("q/User.java", &user),
+                (
+                    "q/Slot.java",
+                    "package q;\nclass Slot { static void runNow() {} }\n",
+                ),
+            ],
+            &["::Tool::runNow", "Slot.java::Slot::runNow"],
+        )
+        .await;
+        assert_eq!(
+            edges,
+            [("call".to_string(), "calls", target.to_string())],
+            "{imports}"
+        );
+    }
 }

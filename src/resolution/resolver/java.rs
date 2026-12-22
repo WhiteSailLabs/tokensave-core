@@ -379,24 +379,29 @@ impl<'a> ReferenceResolver<'a> {
         let name = simple_ref_name(raw);
         let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
         let owner = self.java_call_owner(caller)?;
-        let ty = match Invocation::decode(raw) {
+        let (ty, declared) = match Invocation::decode(raw) {
             Some(Invocation {
-                receiver: Receiver::Value(ty) | Receiver::Type(ty),
+                receiver: Receiver::Value(ty),
                 ..
-            }) => ty,
+            }) => (ty, true),
+            Some(Invocation {
+                receiver: Receiver::Type(ty),
+                ..
+            }) => (ty, false),
             Some(_) => return None,
             None => raw
                 .rsplit_once("::")
                 .or_else(|| raw.rsplit_once('.'))
-                .map(|(ty, _)| ty.to_string())?,
+                .map(|(ty, _)| (ty.to_string(), false))?,
         };
         if self.java_type(owner, &ty).is_some() {
             return None;
         }
         // A field in scope obscures a Kotlin or Scala type too, even when the
-        // field's own type is not indexed.
+        // field's own type is not indexed. The declared type of a value is
+        // always a type.
         let head = ty.split('.').next().unwrap_or(&ty);
-        if self.java_scope_field(owner, head).is_some() {
+        if !declared && self.java_scope_field(owner, head).is_some() {
             return None;
         }
         let receiver = self.java_type_in_scope(owner, &ty, |node| {
@@ -514,7 +519,7 @@ impl<'a> ReferenceResolver<'a> {
             }
             scope = self.java_enclosing_type(current);
         }
-        self.java_static_import_field(owner, name, named)
+        self.java_static_import_field(owner, named)
     }
 
     /// A field named by a static import: `import static p.Holder.Slot;`, or
@@ -522,37 +527,40 @@ impl<'a> ReferenceResolver<'a> {
     fn java_static_import_field(
         &self,
         owner: &'a Node,
-        name: &str,
         named: &[&'a Node],
     ) -> Option<(&'a Node, &FieldDeclaration)> {
-        let holders = |member: &'static str| {
-            let member = if member.is_empty() { name } else { member };
+        let fields = |member: &'a str| {
             self.java
                 .imports
                 .get(owner.file_path.as_str())
                 .into_iter()
                 .flatten()
                 .filter(|import| is_static_import(import))
-                .filter_map(move |import| import.name.rsplit_once('.'))
-                .filter_map(move |(holder, found)| (found == member).then_some(holder))
+                .filter_map(|import| import.name.rsplit_once('.'))
+                .filter(move |(_, found)| *found == member)
+                .filter_map(|(holder, _)| self.java_type(owner, holder))
+                .filter_map(|holder| self.java_member_field(holder, named))
+                // A static import brings in only static, accessible fields.
+                .filter(|(node, field)| {
+                    field.is_static
+                        && !field.is_private
+                        && (node.visibility != Visibility::Private
+                            || self.java.package(&node.file_path)
+                                == self.java.package(&owner.file_path))
+                })
         };
-        if holders("").next().is_some() {
-            let holder = unique(holders(""))?;
-            return self.java_member_field(self.java_type(owner, holder)?, named);
-        }
-        // Two wildcard holders can inherit the same field.
-        let mut found: Option<(&'a Node, &FieldDeclaration)> = None;
-        for holder in holders("*") {
-            let field = self
-                .java_type(owner, holder)
-                .and_then(|holder| self.java_member_field(holder, named));
-            match (field, found) {
-                (Some((node, _)), Some((first, _))) if node.id != first.id => return None,
-                (Some(field), _) => found = Some(field),
-                (None, _) => {}
+        // A single import can name a method, so only a field it finds takes
+        // precedence. Two holders can inherit the same field.
+        let name = named.first()?.name.as_str();
+        for member in [name, "*"] {
+            let mut found = fields(member);
+            if let Some(first) = found.next() {
+                return found
+                    .all(|(node, _)| node.id == first.0.id)
+                    .then_some(first);
             }
         }
-        found
+        None
     }
 
     fn java_member_field(
