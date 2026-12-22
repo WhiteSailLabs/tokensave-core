@@ -297,6 +297,40 @@ pub fn detect_default_branch(project_root: &Path) -> Option<String> {
     None
 }
 
+/// The branch a new index may be recorded under, or `None` when no branch
+/// name describes the checked-out files.
+///
+/// A detached HEAD, the usual state of a submodule, is only an index of the
+/// default branch while both point at the same commit. Recording it under
+/// the default branch otherwise makes a read of that branch return another
+/// commit's symbols (#57).
+pub fn initial_index_branch(project_root: &Path) -> Option<String> {
+    let active = current_branch(project_root);
+    let Some(default) = detect_default_branch(project_root) else {
+        return active;
+    };
+    if active.is_some() || head_is_at_branch(project_root, &default) {
+        return Some(default);
+    }
+    None
+}
+
+/// Whether HEAD is the tip of `branch`: of the local branch, or of its
+/// `origin` counterpart when there is no local one.
+fn head_is_at_branch(project_root: &Path, branch: &str) -> bool {
+    let Ok(repo) = gix::open(project_root) else {
+        return false;
+    };
+    let Ok(head) = repo.head_id() else {
+        return false;
+    };
+    branch_refs(branch)
+        .iter()
+        .find_map(|name| repo.find_reference(name.as_str()).ok())
+        .and_then(|mut reference| reference.peel_to_id().ok())
+        .is_some_and(|tip| tip == head)
+}
+
 /// How the recorded default branch compares with the repository (#874).
 ///
 /// `branch-meta.json` records the default branch once, at init. A rename

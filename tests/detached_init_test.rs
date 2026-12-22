@@ -1,0 +1,108 @@
+//! A detached checkout must not be indexed under a branch it does not match
+//! (tokensave-dev/tokensave-core#57).
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+use tokensave_core::branch_meta::load_branch_meta;
+use tokensave_core::config::get_tokensave_dir;
+use tokensave_core::tokensave::TokenSave;
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(["-c", "core.hooksPath=", "-c", "commit.gpgsign=false"])
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+fn commit(dir: &Path, source: &str) {
+    fs::write(dir.join("lib.rs"), source).expect("write source");
+    git(dir, &["add", "lib.rs"]);
+    git(dir, &["commit", "-q", "-m", "fixture"]);
+}
+
+/// A repository whose `main` declares `on_main`, with HEAD detached there.
+fn detached_repository() -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    commit(dir.path(), "pub fn on_main() {}\n");
+    git(dir.path(), &["checkout", "-q", "--detach"]);
+    dir
+}
+
+async fn names(ts: &TokenSave) -> Vec<String> {
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    nodes.into_iter().map(|node| node.name).collect()
+}
+
+#[tokio::test]
+async fn divergent_detached_head_is_not_published_as_the_default_branch() {
+    let dir = detached_repository();
+    let root = dir.path();
+    commit(root, "pub fn pinned_only() {}\n");
+
+    let ts = TokenSave::init(root).await.expect("init");
+    ts.index_all().await.expect("index");
+    drop(ts);
+
+    assert!(load_branch_meta(&get_tokensave_dir(root)).is_none());
+    let error = TokenSave::open_read_only(root, Some("main"))
+        .await
+        .err()
+        .expect("main has no index");
+    assert!(error.to_string().contains("no branch tracking"), "{error}");
+    let detached = TokenSave::open_read_only(root, None).await.expect("open");
+    assert_eq!(detached.serving_branch(), None);
+    assert!(names(&detached).await.contains(&"pinned_only".to_string()));
+    drop(detached);
+
+    // Attached again, the explicit name stays refused and a sync refreshes
+    // the single index from the branch.
+    git(root, &["switch", "-q", "main"]);
+    assert!(TokenSave::open_read_only(root, Some("main")).await.is_err());
+    let ts = TokenSave::open(root).await.expect("reopen");
+    ts.sync().await.expect("sync");
+    let names = names(&ts).await;
+    assert!(names.contains(&"on_main".to_string()), "{names:?}");
+    assert!(!names.contains(&"pinned_only".to_string()), "{names:?}");
+}
+
+#[tokio::test]
+async fn detached_head_at_the_default_branch_tip_keeps_its_name() {
+    let dir = detached_repository();
+    let ts = TokenSave::init(dir.path()).await.expect("init");
+    ts.index_all().await.expect("index");
+    drop(ts);
+
+    let main = TokenSave::open_read_only(dir.path(), Some("main"))
+        .await
+        .expect("main is indexed");
+    assert!(names(&main).await.contains(&"on_main".to_string()));
+
+    let fallback = TokenSave::open_read_only(dir.path(), None)
+        .await
+        .expect("open detached");
+    let warning = fallback.fallback_warning().expect("fallback is reported");
+    assert!(
+        warning.contains("detached HEAD") && warning.contains("'main'"),
+        "{warning}"
+    );
+}
+
+#[tokio::test]
+async fn divergent_detached_init_drops_metadata_of_an_earlier_index() {
+    let dir = detached_repository();
+    let root = dir.path();
+    drop(TokenSave::init(root).await.expect("init on main"));
+    assert!(load_branch_meta(&get_tokensave_dir(root)).is_some());
+
+    commit(root, "pub fn pinned_only() {}\n");
+    drop(TokenSave::init(root).await.expect("init detached"));
+    assert!(load_branch_meta(&get_tokensave_dir(root)).is_none());
+}
