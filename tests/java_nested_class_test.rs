@@ -1102,3 +1102,34 @@ fn initializer_with_a_class_keeps_its_local_enum() {
     node_by_qualified_name(&result, "C.java::C::<init>:1::E::run");
     node_by_qualified_name(&result, "C.java::C::<init>:1::Local");
 }
+
+#[tokio::test]
+async fn local_enums_own_their_calls_in_every_enclosing_body() {
+    for (header, footer) in [("{", "}"), ("static {", "}"), ("void m() {", "}")] {
+        let source = format!(
+            r#"class C {{
+    static void outer() {{}}
+    {header}
+        enum E {{
+            A;
+            void hit() {{}}
+            Runnable viaLambda = () -> C.outer();
+            Runnable viaClass = new Runnable() {{ public void run() {{ hit(); }} }};
+        }}
+        class Local {{}}
+    {footer}
+}}
+"#
+        );
+        let (_dir, ts) = index_source("C.java", &source).await;
+        let outer = caller_names(&ts, "outer").await;
+        assert_eq!(outer.len(), 1, "{header} {outer:?}");
+        assert!(outer[0].ends_with("::E::viaLambda"), "{header} {outer:?}");
+        let hit = caller_names(&ts, "hit").await;
+        assert_eq!(hit.len(), 1, "{header} {hit:?}");
+        assert!(
+            hit[0].ends_with("::E::viaClass::<anonymous>::run"),
+            "{header} {hit:?}"
+        );
+    }
+}

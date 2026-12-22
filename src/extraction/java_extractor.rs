@@ -466,11 +466,7 @@ impl JavaExtractor {
                         });
                     });
                 }
-                // The generic walk indexed these in instance blocks; keep them
-                // when the block also declares a class.
-                "enum_declaration" | "interface_declaration"
-                    if owner_name.starts_with("<init>") =>
-                {
+                "enum_declaration" | "interface_declaration" => {
                     Self::with_owner(state, owner_name, owner_id, |state| {
                         Self::visit_node(state, child);
                     });
@@ -2496,6 +2492,8 @@ impl JavaExtractor {
                 "method_declaration"
                 | "constructor_declaration"
                 | "class_declaration"
+                | "enum_declaration"
+                | "interface_declaration"
                 | "class_body" => continue,
                 "lambda_expression" => {
                     Self::extract_call_sites(state, child, caller, Some(EdgeKind::DeferredCalls));
