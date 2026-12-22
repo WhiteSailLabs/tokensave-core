@@ -2484,6 +2484,10 @@ impl Database {
     /// given as (caller id, line, callee bare name), so a re-resolution of
     /// every reference at those sites can write them afresh (#597).
     /// Duplicate sites are ignored and direct edges retain their ownership.
+    ///
+    /// Commits in a transaction of its own on a separate connection, so it
+    /// needs a graph stored in a file and must not be awaited while the caller
+    /// holds a write transaction on [`Self::conn`].
     pub async fn delete_call_edges_at_sites(&self, sites: &[(String, u32, String)]) -> Result<()> {
         self.delete_call_edges_at_sites_counted(sites)
             .await
