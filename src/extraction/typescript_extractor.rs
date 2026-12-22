@@ -2,6 +2,7 @@
 ///
 /// Parses TypeScript (.ts, .tsx, .mts, .cts) and JavaScript (.js, .jsx, .mjs, .cjs)
 /// source files and emits nodes and edges for the code graph.
+use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tree_sitter::{Node as TsNode, Parser, Range, Tree};
@@ -14,6 +15,8 @@ use crate::resolution::js_specifier::{
 use crate::types::{
     generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind, UnresolvedRef, Visibility,
 };
+
+mod vue_options;
 
 /// Extracts code graph nodes and edges from TypeScript/JavaScript source files
 /// using tree-sitter.
@@ -127,7 +130,16 @@ impl TypeScriptExtractor {
 
         for (extension, range) in regions {
             match Self::parse_source(source, extension, range) {
-                Ok(tree) => Self::visit_children(&mut state, tree.root_node()),
+                Ok(tree) => {
+                    Self::visit_children(&mut state, tree.root_node());
+                    if range.is_some()
+                        && Path::new(file_path)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"))
+                    {
+                        vue_options::visit(&mut state, tree.root_node());
+                    }
+                }
                 Err(message) if range.is_none() => {
                     state.nodes.clear();
                     state.errors.push(message);
@@ -967,7 +979,15 @@ impl TypeScriptExtractor {
     fn visit_method(state: &mut ExtractionState, node: TsNode<'_>) -> String {
         let name = find_child_by_kind(node, "property_identifier")
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+        Self::named_method(state, node, name, None)
+    }
 
+    fn named_method(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        name: String,
+        group: Option<&str>,
+    ) -> String {
         let kind = if name == "constructor" {
             NodeKind::Constructor
         } else {
@@ -984,7 +1004,15 @@ impl TypeScriptExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &kind, &name, start_line);
+        let id = match group {
+            Some(group) => generate_node_id(
+                &state.file_path,
+                &kind,
+                &format!("{group}::{name}"),
+                start_line,
+            ),
+            None => generate_node_id(&state.file_path, &kind, &name, start_line),
+        };
         let metrics = count_complexity(node, &TYPESCRIPT_COMPLEXITY, &state.source);
 
         let graph_node = Node {
@@ -1061,6 +1089,15 @@ impl TypeScriptExtractor {
     fn visit_field(state: &mut ExtractionState, node: TsNode<'_>) -> String {
         let name = find_child_by_kind(node, "property_identifier")
             .map_or_else(|| "<anonymous>".to_string(), |n| state.node_text(n));
+        Self::named_field(state, node, name, None)
+    }
+
+    fn named_field(
+        state: &mut ExtractionState,
+        node: TsNode<'_>,
+        name: String,
+        group: Option<&str>,
+    ) -> String {
         let visibility = Self::extract_ts_accessibility(state, node);
         let text = state.node_text(node);
         let start_line = node.start_position().row as u32;
@@ -1068,7 +1105,15 @@ impl TypeScriptExtractor {
         let start_column = node.start_position().column as u32;
         let end_column = node.end_position().column as u32;
         let qualified_name = format!("{}::{}", state.qualified_prefix(), name);
-        let id = generate_node_id(&state.file_path, &NodeKind::Field, &name, start_line);
+        let id = match group {
+            Some(group) => generate_node_id(
+                &state.file_path,
+                &NodeKind::Field,
+                &format!("{group}::{name}"),
+                start_line,
+            ),
+            None => generate_node_id(&state.file_path, &NodeKind::Field, &name, start_line),
+        };
 
         let graph_node = Node {
             id: id.clone(),

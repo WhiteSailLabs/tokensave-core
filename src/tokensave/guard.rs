@@ -716,6 +716,7 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         std::process::Command::new("kill")
+            .stdin(std::process::Stdio::null())
             .args(["-0", &pid.to_string()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -725,6 +726,7 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         std::process::Command::new("tasklist")
+            .stdin(std::process::Stdio::null())
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

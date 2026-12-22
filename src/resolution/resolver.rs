@@ -12,6 +12,7 @@ use super::constants::{
     SELF_TYPE, SWIFT_MAX_INHERITANCE_DEPTH, SWIFT_PACKAGE_MANIFEST, SWIFT_SPM_SOURCES_DIR,
     SWIFT_SPM_TESTS_DIR, SWIFT_STDLIB_METHODS, SWIFT_TYPED,
 };
+use crate::extraction::is_vue_option_member;
 use crate::extraction::swift_constants::SWIFT_TRAILING_CLOSURE_LABEL;
 use crate::types::{
     AmbiguousCall, Edge, EdgeKind, Node, NodeKind, ResolutionResult, ResolvedBy, ResolvedRef,
@@ -864,7 +865,21 @@ impl<'a> ReferenceResolver<'a> {
         let mut java = java::JavaIndex::default();
         let mut rust_imports = rust_modules::RustImports::default();
 
-        for node in all_nodes {
+        // Several lookups take the first of equally good candidates, so index
+        // the nodes in source order. Database order changes when an edited
+        // file's rows are replaced, and the same source would then resolve
+        // differently after a sync than in a fresh index.
+        let mut ordered: Vec<&'a Node> = all_nodes.iter().collect();
+        ordered.sort_by(|a, b| {
+            (&a.file_path, a.start_line, a.start_column, &a.id).cmp(&(
+                &b.file_path,
+                b.start_line,
+                b.start_column,
+                &b.id,
+            ))
+        });
+
+        for &node in &ordered {
             java.insert(node);
             rust_imports.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
@@ -952,8 +967,13 @@ impl<'a> ReferenceResolver<'a> {
         // in-scope qualifier (alias, or the package identifier derived from the
         // import path — handling `/vN` versioned paths) -> the full import path.
         let mut go_import_qualifiers: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for node in all_nodes {
+        for &node in &ordered {
             if node.kind != NodeKind::Use || lang_from_path(&node.file_path) != "go" {
+                continue;
+            }
+            // The extractor marks blank (`_`) and dot (`.`) imports public.
+            // They bind no qualifier.
+            if node.visibility == Visibility::Pub {
                 continue;
             }
             // A Go Use node `name` is `<path>` or `<path> as <alias>`.
@@ -965,14 +985,10 @@ impl<'a> ReferenceResolver<'a> {
             let Some(qualifier) = crate::go_import::import_identifier(&node.name) else {
                 continue;
             };
-            // Blank (`_`) / dot (`.`) imports derive no usable qualifier — skip.
-            if qualifier == "_" || qualifier == "." {
-                continue;
-            }
-            go_import_qualifiers
+            let qualifiers = go_import_qualifiers
                 .entry(node.file_path.clone())
-                .or_default()
-                .insert(qualifier, path.to_string());
+                .or_default();
+            qualifiers.insert(qualifier, path.to_string());
         }
 
         Self {
@@ -2725,6 +2741,10 @@ impl<'a> ReferenceResolver<'a> {
     /// associated type named by a bare type.
     fn is_candidate(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         kind_compatible(uref, &node.kind)
+            // Vue extraction binds component methods by receiver. A name match
+            // alone could rebind another receiver to one or treat a watcher as
+            // an instance method.
+            && (uref.reference_kind != EdgeKind::Calls || !is_vue_option_member(node))
             && (uref.reference_kind != EdgeKind::Reopens
                 || (node.id != uref.from_node_id
                     && !qualified_name_without_file_prefix(node)
