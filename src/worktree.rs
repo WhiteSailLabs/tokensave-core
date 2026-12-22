@@ -46,6 +46,7 @@ pub struct WorktreeIndexMismatch {
 /// which is exactly the distinction this module relies on.
 pub fn git_worktree_root(dir: &Path) -> Option<PathBuf> {
     let output = Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dir)
         .output()
@@ -74,6 +75,7 @@ pub fn git_worktree_root(dir: &Path) -> Option<PathBuf> {
 pub fn main_checkout_counterpart(dir: &Path) -> Option<PathBuf> {
     let worktree_root = git_worktree_root(dir)?;
     let output = Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["rev-parse", "--git-common-dir"])
         .current_dir(dir)
         .output()
@@ -128,6 +130,7 @@ impl CheckoutIdentity {
     /// the configuration of the repository it runs in.
     pub fn resolve(dir: &Path) -> Option<Self> {
         let output = Command::new("git")
+            .stdin(std::process::Stdio::null())
             .args(["rev-parse", "--show-toplevel", "--git-common-dir"])
             .current_dir(dir)
             .output()
@@ -283,6 +286,7 @@ pub fn worktree_mismatch_notice(m: &WorktreeIndexMismatch) -> String {
 /// reads the configuration of the repository it runs in.
 pub fn repository_worktree_roots(dir: &Path) -> Vec<PathBuf> {
     let Ok(output) = Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["worktree", "list", "--porcelain"])
         .current_dir(dir)
         .output()

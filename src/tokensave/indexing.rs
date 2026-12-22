@@ -2789,6 +2789,7 @@ impl TokenSave {
             && std::fs::metadata(path)
                 .is_ok_and(|metadata| metadata.len() <= self.config.max_file_size)
             && std::process::Command::new("git")
+                .stdin(std::process::Stdio::null())
                 .arg("-C")
                 .arg(&self.project_root)
                 .args(["--literal-pathspecs", "ls-files", "-z", "--", rel])
@@ -3125,6 +3126,7 @@ impl TokenSave {
 /// (sparse checkout, a staged deletion), so callers that care check.
 pub(crate) fn list_git_tracked_files(project_root: &Path) -> Option<Vec<String>> {
     let output = std::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .arg("-C")
         .arg(project_root)
         // -z: NUL-separated output, no C-quoting of non-ASCII paths.
@@ -4337,7 +4339,10 @@ impl TokenSave {
         let resolved_path = abs_path.to_string_lossy().to_string();
         let display_path = rel_path.clone().unwrap_or_else(|| resolved_path.clone());
 
-        let check_output = Command::new("ast-grep").args(["--version"]).output();
+        let check_output = Command::new("ast-grep")
+            .args(["--version"])
+            .stdin(std::process::Stdio::null())
+            .output();
 
         if check_output.is_err() {
             if can_use_literal_rewrite_fallback(pattern) {
@@ -4377,6 +4382,7 @@ impl TokenSave {
         }
 
         let output = Command::new("ast-grep")
+            .stdin(std::process::Stdio::null())
             .args([
                 "run",
                 "-p",
