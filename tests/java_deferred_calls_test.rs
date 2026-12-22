@@ -565,30 +565,71 @@ class Part { void runNested() {} }
     );
 }
 
+/// `import static` spellings that bring the field `p.Holder.Slot` into scope.
+const STATIC_FIELD_IMPORTS: [&str; 3] = [
+    "import static p.Holder.Slot;",
+    "import  static p.Holder.Slot;",
+    "import static p.Holder.*;",
+];
+
 #[tokio::test]
 async fn java_static_imported_field_obscures_a_type_with_the_same_name() {
+    for import in STATIC_FIELD_IMPORTS {
+        let user = format!(
+            "package q;\n{import}\nimport java.util.function.Supplier;\nclass User {{\n    \
+             void viaStaticImport() {{ Slot.runNow(); }}\n    \
+             Supplier<Slot> viaConstructor() {{ return Slot::new; }}\n}}\n"
+        );
+        let edges = obscuring_edges(
+            &[
+                (
+                    "p/Holder.java",
+                    "package p;\npublic class Holder { public static final Tool Slot = new Tool(); }\n",
+                ),
+                (
+                    "p/Tool.java",
+                    "package p;\npublic class Tool { public void runNow() {} }\n",
+                ),
+                ("q/User.java", &user),
+                (
+                    "q/Slot.java",
+                    "package q;\nclass Slot { static void runNow() {} }\n",
+                ),
+            ],
+            &["::Tool::runNow", "Slot.java::Slot::runNow", "Slot.java::Slot"],
+        )
+        .await;
+        let edge =
+            |source: &str, kind, target: &str| (source.to_string(), kind, target.to_string());
+        assert_eq!(
+            edges,
+            [
+                edge("viaConstructor", "uses", "q/Slot.java::Slot"),
+                edge("viaStaticImport", "calls", "p/Tool.java::Tool::runNow"),
+            ],
+            "{import}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn java_field_of_an_unindexed_type_obscures_a_kotlin_class() {
     let edges = obscuring_edges(
         &[
             (
-                "p/Holder.java",
-                "package p;\npublic class Holder { public static final Tool Slot = new Tool(); }\n",
-            ),
-            ("p/Tool.java", "package p;\npublic class Tool { public void runNow() {} }\n"),
-            (
                 "q/User.java",
-                "package q;\nimport static p.Holder.Slot;\nclass User { void viaStaticImport() { Slot.runNow(); } }\n",
+                "package q;\nclass Base { Gone Slot; }\nclass User extends Base {\n    \
+                 void viaField() { Slot.runNow(); }\n}\nclass Plain {\n    \
+                 void viaType() { Slot.runNow(); }\n}\n",
             ),
-            ("q/Slot.java", "package q;\nclass Slot { static void runNow() {} }\n"),
+            (
+                "q/Slot.kt",
+                "package q\n\nclass Slot {\n    fun runNow() {}\n}\n",
+            ),
         ],
-        &["::Tool::runNow", "Slot.java::Slot::runNow"],
+        &["Slot.kt::Slot::runNow"],
     )
     .await;
-    assert_eq!(
-        edges,
-        [(
-            "viaStaticImport".to_string(),
-            "calls",
-            "p/Tool.java::Tool::runNow".to_string()
-        )]
-    );
+    let sources: Vec<_> = edges.iter().map(|(source, _, _)| source.as_str()).collect();
+    assert_eq!(sources, ["viaType"]);
 }

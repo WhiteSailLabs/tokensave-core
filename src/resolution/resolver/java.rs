@@ -393,6 +393,12 @@ impl<'a> ReferenceResolver<'a> {
         if self.java_type(owner, &ty).is_some() {
             return None;
         }
+        // A field in scope obscures a Kotlin or Scala type too, even when the
+        // field's own type is not indexed.
+        let head = ty.split('.').next().unwrap_or(&ty);
+        if self.java_scope_field(owner, head).is_some() {
+            return None;
+        }
         let receiver = self.java_type_in_scope(owner, &ty, |node| {
             matches!(
                 node.kind,
@@ -511,30 +517,42 @@ impl<'a> ReferenceResolver<'a> {
         self.java_static_import_field(owner, name, named)
     }
 
-    /// A field named by a single static import such as `import static p.Holder.Slot;`.
+    /// A field named by a static import: `import static p.Holder.Slot;`, or
+    /// `import static p.Holder.*;` when no single import names it.
     fn java_static_import_field(
         &self,
         owner: &'a Node,
         name: &str,
         named: &[&'a Node],
     ) -> Option<(&'a Node, &FieldDeclaration)> {
-        let holders = self
-            .java
-            .imports
-            .get(owner.file_path.as_str())?
-            .iter()
-            .filter(|import| {
-                import
-                    .signature
-                    .as_deref()
-                    .is_some_and(|text| text.split_whitespace().nth(1) == Some("static"))
-            })
-            .filter_map(|import| {
-                let (holder, member) = import.name.rsplit_once('.')?;
-                (member == name).then_some(holder)
-            });
-        let holder = unique(holders)?;
-        self.java_member_field(self.java_type(owner, holder)?, named)
+        let holders = |member: &'static str| {
+            let member = if member.is_empty() { name } else { member };
+            self.java
+                .imports
+                .get(owner.file_path.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|import| is_static_import(import))
+                .filter_map(move |import| import.name.rsplit_once('.'))
+                .filter_map(move |(holder, found)| (found == member).then_some(holder))
+        };
+        if holders("").next().is_some() {
+            let holder = unique(holders(""))?;
+            return self.java_member_field(self.java_type(owner, holder)?, named);
+        }
+        // Two wildcard holders can inherit the same field.
+        let mut found: Option<(&'a Node, &FieldDeclaration)> = None;
+        for holder in holders("*") {
+            let field = self
+                .java_type(owner, holder)
+                .and_then(|holder| self.java_member_field(holder, named));
+            match (field, found) {
+                (Some((node, _)), Some((first, _))) if node.id != first.id => return None,
+                (Some(field), _) => found = Some(field),
+                (None, _) => {}
+            }
+        }
+        found
     }
 
     fn java_member_field(
@@ -658,18 +676,28 @@ impl<'a> ReferenceResolver<'a> {
                 return Some(node);
             }
         }
+        let imported_path = |import: &Node| {
+            if suffix.is_empty() {
+                import.name.clone()
+            } else {
+                format!("{}.{suffix}", import.name)
+            }
+        };
+        // A static import can name a field or method, which hides no type.
         let mut imports = using
             .clone()
-            .filter(|import| import.name.rsplit('.').next() == Some(head));
+            .filter(|import| import.name.rsplit('.').next() == Some(head))
+            .filter(|import| {
+                !is_static_import(import) || {
+                    let path = imported_path(import);
+                    candidates.clone().any(|node| matches_full(node, &path))
+                }
+            });
         if let Some(import) = imports.next() {
             if imports.next().is_some() {
                 return None;
             }
-            let path = if suffix.is_empty() {
-                import.name.clone()
-            } else {
-                format!("{}.{suffix}", import.name)
-            };
+            let path = imported_path(import);
             return unique(candidates.filter(|node| matches_full(node, &path)));
         }
         let package = self.java.package(&context.file_path);
@@ -960,6 +988,14 @@ fn is_java_scope_member(kind: &NodeKind) -> bool {
         kind,
         NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock | NodeKind::EnumVariant
     )
+}
+
+/// Whether a Java import node is an `import static`.
+fn is_static_import(import: &Node) -> bool {
+    import
+        .signature
+        .as_deref()
+        .is_some_and(|text| text.split_whitespace().nth(1) == Some("static"))
 }
 
 fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {

@@ -1132,7 +1132,7 @@ impl Database {
                          WHEN file_path LIKE '%.java' AND kind = 'field'
                          THEN signature
                          WHEN file_path LIKE '%.java' AND kind = 'use'
-                              AND signature LIKE 'import static %'
+                              AND signature LIKE 'import%static%'
                          THEN signature END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
