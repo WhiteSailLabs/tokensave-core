@@ -173,7 +173,7 @@ impl TouchedSet {
             // that contributes neither the receiver name nor the final method.
             || (self.java_changed && super::resolver::lang_from_path(file_path) == "java")
             || self.names.contains(reference_name)
-            || self.names.contains(super::simple_ref_name(reference_name))
+            || self.names.contains(super::target_ref_name(reference_name))
             || (self.csharp_changed
                 && super::resolver::xaml_reference_name(file_path, reference_name)
                     .and_then(|name| name.split_once("::"))

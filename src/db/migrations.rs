@@ -20,9 +20,15 @@ const LATEST_VERSION: u32 = 21;
 const DIRECT_EDGE_INDEX_SQL: &str =
     "CREATE INDEX IF NOT EXISTS idx_edges_also_direct ON edges(id) WHERE also_direct = 1;";
 
+/// Metadata key set to `1` while a migrated graph still needs a rebuild from
+/// source. The migration sets it together with the new version, because the
+/// process that migrates cannot always rebuild: it may read another branch's
+/// database, or another process may hold the sync lock. A full index resets it.
+pub(crate) const REBUILD_PENDING_METADATA: &str = "schema_rebuild_pending";
+
 /// Upgrades from v20 only add storage for future overlapping edge writes.
 /// Keep the indexed graph, including independently inserted edges, in place.
-pub(crate) fn requires_reindex(previous_version: u32) -> bool {
+fn requires_reindex(previous_version: u32) -> bool {
     previous_version < 20
 }
 
@@ -404,14 +410,10 @@ pub async fn create_schema(conn: &Connection) -> Result<()> {
 /// is bumped inside the same transaction.
 /// Returns `true` if any migrations were applied, `false` if already up-to-date.
 pub async fn migrate(conn: &Connection) -> Result<bool> {
-    Ok(migrate_from(conn).await?.is_some())
-}
-
-pub(super) async fn migrate_from(conn: &Connection) -> Result<Option<u32>> {
     let current = get_version(conn).await?;
     super::compatibility::check(conn, LATEST_VERSION).await?;
     if current >= LATEST_VERSION {
-        return Ok(None);
+        return Ok(false);
     }
 
     eprintln!("[tokensave] migrating database schema v{current} → v{LATEST_VERSION}…");
@@ -441,6 +443,13 @@ pub(super) async fn migrate_from(conn: &Connection) -> Result<Option<u32>> {
         }
         if current < LATEST_VERSION {
             run_migrations(conn, current).await?;
+            if requires_reindex(current) && table_exists(conn, "metadata").await? {
+                conn.execute(
+                    "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, '1')",
+                    params![REBUILD_PENDING_METADATA],
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -454,7 +463,7 @@ pub(super) async fn migrate_from(conn: &Connection) -> Result<Option<u32>> {
                     message: format!("failed to commit migrations: {e}"),
                     operation: "migrate_commit".to_string(),
                 })?;
-            Ok((current < LATEST_VERSION).then_some(current))
+            Ok(current < LATEST_VERSION)
         }
         Err(e) => {
             let _ = conn.execute("ROLLBACK", ()).await;

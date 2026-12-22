@@ -1102,6 +1102,9 @@ impl TokenSave {
         self.db
             .set_metadata(RESOLUTION_PENDING_METADATA, "0")
             .await?;
+        self.db
+            .set_metadata(crate::db::migrations::REBUILD_PENDING_METADATA, "0")
+            .await?;
         commit_span.finish();
         if let Some(elapsed_us) = run_span.end(true) {
             crate::profile::record_run(true, total, elapsed_us, total_nodes + total_edges);
