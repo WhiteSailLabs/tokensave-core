@@ -728,7 +728,9 @@ impl<'a> ReferenceResolver<'a> {
                         .filter(|node| matches_full(node, &import.name))
                         .peekable();
                     denoted.peek().is_none()
-                        || denoted.any(|node| self.java.types.contains_key(node.id.as_str()))
+                        || denoted.any(|node| {
+                            self.java.types.contains_key(node.id.as_str()) || is_type(&node.kind)
+                        })
                 }
             });
         if let Some(import) = imports.next() {
@@ -1025,6 +1027,25 @@ fn is_java_scope_member(kind: &NodeKind) -> bool {
     matches!(
         kind,
         NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock | NodeKind::EnumVariant
+    )
+}
+
+/// Whether `kind` is a type of any JVM language.
+fn is_type(kind: &NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Class
+            | NodeKind::InnerClass
+            | NodeKind::Interface
+            | NodeKind::Enum
+            | NodeKind::Record
+            | NodeKind::Trait
+            | NodeKind::CaseClass
+            | NodeKind::DataClass
+            | NodeKind::SealedClass
+            | NodeKind::ScalaObject
+            | NodeKind::KotlinObject
+            | NodeKind::CompanionObject
     )
 }
 
