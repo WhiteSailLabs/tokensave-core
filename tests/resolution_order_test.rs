@@ -127,3 +127,53 @@ async fn undoing_edits_restores_the_fresh_call_targets() {
         assert_eq!(calls(&ts).await, fresh);
     }
 }
+
+/// Indexes a Go project with packages `a/client` and `b/client`, whose clauses
+/// are `a` and `b`, and returns the file each `Fetch` call in `main` reaches.
+async fn go_fetch_targets(imports: &str, a: &str, b: &str) -> Vec<(String, String)> {
+    let dir = TempDir::new().expect("temp dir");
+    let main = format!(
+        "package main\n\nimport (\n{imports}\n)\n\nfunc main() {{\n\tclient.Fetch()\n\tother.Fetch()\n}}\n"
+    );
+    write(dir.path(), "main.go", &main);
+    for (path, package) in [("a/client/a.go", a), ("b/client/b.go", b)] {
+        let source = format!("package {package}\n\nfunc Fetch() {{}}\n");
+        write(dir.path(), path, &source);
+    }
+    let ts = TokenSave::init(dir.path()).await.expect("init");
+    ts.index_all().await.expect("index");
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let refs = ts.db().get_unresolved_refs().await.expect("references");
+    let mut found: Vec<_> = ReferenceResolver::from_nodes(&nodes)
+        .resolve_all(&refs)
+        .resolved
+        .into_iter()
+        .filter(|found| found.original.reference_name.ends_with(".Fetch"))
+        .map(|found| {
+            let target = nodes.iter().find(|node| node.id == found.target_node_id);
+            (
+                found.original.reference_name,
+                target.expect("target node").file_path.clone(),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn go_selectors_follow_the_package_clause_of_the_import() {
+    let edge = |call: &str, file: &str| (call.to_string(), file.to_string());
+    let unaliased = "\t\"example.com/m/a/client\"\n\t\"example.com/m/b/client\"";
+    assert_eq!(
+        go_fetch_targets(unaliased, "other", "client").await,
+        [
+            edge("client.Fetch", "b/client/b.go"),
+            edge("other.Fetch", "a/client/a.go"),
+        ]
+    );
+    let blank_first = "\t_ \"example.com/m/a/client\"\n\t\"example.com/m/b/client\"";
+    assert!(go_fetch_targets(blank_first, "client", "client")
+        .await
+        .contains(&edge("client.Fetch", "b/client/b.go")));
+}

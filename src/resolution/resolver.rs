@@ -801,6 +801,56 @@ fn go_file_in_package(file_path: &str, import_path: &str) -> bool {
         .all(|(d, i)| d == i)
 }
 
+/// Package names declared by the indexed Go files, by the last segment of
+/// their directory.
+struct GoPackageNames<'a>(HashMap<&'a str, Vec<(&'a str, &'a str)>>);
+
+impl<'a> GoPackageNames<'a> {
+    fn new(nodes: &[&'a Node]) -> Self {
+        let mut packages: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+        for node in nodes {
+            // An external test package shares the directory of the package it
+            // tests and cannot be imported.
+            if node.kind != NodeKind::GoPackage || node.file_path.ends_with("_test.go") {
+                continue;
+            }
+            let Some((dir, _)) = node.file_path.rsplit_once('/') else {
+                continue;
+            };
+            let found = packages
+                .entry(dir.rsplit('/').next().unwrap_or(dir))
+                .or_default();
+            let package = (node.file_path.as_str(), node.name.as_str());
+            // Nodes are ordered by file, so one directory's files are adjacent.
+            if !found.last().is_some_and(|(file, name)| {
+                file.rsplit_once('/').map(|(dir, _)| dir) == Some(dir) && *name == package.1
+            }) {
+                found.push(package);
+            }
+        }
+        Self(packages)
+    }
+
+    /// The name declared by the package at `import_path`, when it is indexed
+    /// and its files agree on it.
+    fn declared_by(&self, import_path: &str) -> Option<&'a str> {
+        let found = self.0.get(import_path.rsplit('/').next()?)?;
+        let depth = |file: &str| file.matches('/').count();
+        let matching = || {
+            found
+                .iter()
+                .filter(|(file, _)| go_file_in_package(file, import_path))
+        };
+        // The longest directory match is the most specific one.
+        let deepest = matching().map(|(file, _)| depth(file)).max()?;
+        let mut names = matching()
+            .filter(|(file, _)| depth(file) == deepest)
+            .map(|(_, name)| *name);
+        let name = names.next()?;
+        names.all(|other| other == name).then_some(name)
+    }
+}
+
 /// Resolves unresolved references into concrete edges by matching them against
 /// known nodes.
 ///
@@ -966,9 +1016,15 @@ impl<'a> ReferenceResolver<'a> {
         // Build the Go selector-qualifier map: for each Go Use node, record the
         // in-scope qualifier (alias, or the package identifier derived from the
         // import path — handling `/vN` versioned paths) -> the full import path.
+        let go_packages = GoPackageNames::new(&ordered);
         let mut go_import_qualifiers: HashMap<String, HashMap<String, String>> = HashMap::new();
         for &node in &ordered {
             if node.kind != NodeKind::Use || lang_from_path(&node.file_path) != "go" {
+                continue;
+            }
+            // The extractor marks blank (`_`) and dot (`.`) imports public.
+            // They bind no qualifier.
+            if node.visibility == Visibility::Pub {
                 continue;
             }
             // A Go Use node `name` is `<path>` or `<path> as <alias>`.
@@ -977,19 +1033,25 @@ impl<'a> ReferenceResolver<'a> {
                 .split_once(" as ")
                 .map_or(node.name.as_str(), |(p, _)| p)
                 .trim();
-            let Some(qualifier) = crate::go_import::import_identifier(&node.name) else {
+            let aliased = node.name.contains(" as ");
+            let declared = if aliased {
+                None
+            } else {
+                go_packages.declared_by(path)
+            };
+            // An alias or an indexed package clause is certain. A name taken
+            // from the path is a guess and never replaces a certain one.
+            let certain = aliased || declared.is_some();
+            let Some(qualifier) = declared
+                .map(str::to_string)
+                .or_else(|| crate::go_import::import_identifier(&node.name))
+            else {
                 continue;
             };
-            // Blank (`_`) / dot (`.`) imports derive no usable qualifier — skip.
-            if qualifier == "_" || qualifier == "." {
-                continue;
-            }
             let qualifiers = go_import_qualifiers
                 .entry(node.file_path.clone())
                 .or_default();
-            // An alias is certain; a name taken from the path is a guess,
-            // since the package there may declare another one.
-            if node.name.contains(" as ") {
+            if certain {
                 qualifiers.insert(qualifier, path.to_string());
             } else {
                 qualifiers
