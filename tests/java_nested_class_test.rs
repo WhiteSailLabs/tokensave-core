@@ -1253,3 +1253,31 @@ async fn enum_constant_body_call_does_not_bind_to_an_enum_overload() {
         }
     }
 }
+
+#[tokio::test]
+async fn local_enum_field_initializers_and_constant_arguments_keep_their_members() {
+    let (_dir, ts) = index_source(
+        "C.java",
+        r#"class C {
+    static int size() { return 1; }
+    static void lazy() {}
+    static void target() {}
+    void f() {
+        enum Mode {
+            SAVE(new Runnable() { public void run() { C.target(); } });
+            final int size = C.size();
+            final Runnable later = () -> C.lazy();
+            Mode(Runnable action) {}
+        }
+    }
+}"#,
+    )
+    .await;
+    assert_eq!(caller_names(&ts, "size").await, ["C.java::C::f"]);
+    let lazy = caller_names(&ts, "lazy").await;
+    assert_eq!(lazy.len(), 1, "{lazy:?}");
+    assert!(lazy[0].ends_with("::Mode::later"), "{lazy:?}");
+    let callers = caller_names(&ts, "target").await;
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert!(callers[0].ends_with("::run"), "{callers:?}");
+}

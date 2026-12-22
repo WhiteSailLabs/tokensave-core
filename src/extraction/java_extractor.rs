@@ -50,6 +50,8 @@ struct ExtractionState {
     body_class_scope: Option<String>,
     body_class_methods: Option<BodyClassMethods>,
     has_local_classes: bool,
+    /// Skip lambdas and method references, which the field node records.
+    eager_calls_only: bool,
     local_receiver_methods: HashMap<usize, BodyClassMethods>,
     initializer_ids: HashSet<String>,
 }
@@ -74,6 +76,7 @@ impl ExtractionState {
             body_class_scope: None,
             body_class_methods: None,
             has_local_classes: false,
+            eager_calls_only: false,
             local_receiver_methods: HashMap::new(),
             initializer_ids: HashSet::new(),
         }
@@ -796,6 +799,10 @@ impl JavaExtractor {
 
         // A constant with a body (`A { void m() {} }`) is an anonymous
         // subclass of the enum; its members belong to the constant.
+        let arguments = node.child_by_field_name("arguments");
+        if let Some(arguments) = arguments {
+            Self::visit_body_classes(state, arguments, &name, &id);
+        }
         if let Some(body) = node.child_by_field_name("body") {
             Self::with_body_class_identity(state, node, "<constant>", |state| {
                 Self::visit_class_body(state, name, id, Some(body));
@@ -2517,6 +2524,7 @@ impl JavaExtractor {
                     Self::extract_unowned_calls(state, child, caller, kind);
                     continue;
                 }
+                "lambda_expression" | "method_reference" if state.eager_calls_only => continue,
                 "lambda_expression" => {
                     Self::extract_call_sites(state, child, caller, Some(EdgeKind::DeferredCalls));
                     continue;
@@ -2548,25 +2556,42 @@ impl JavaExtractor {
 
     /// Extracts the calls in a local enum or interface that its own visit does
     /// not: enum constant arguments and interface constants have no caller
-    /// node, so the enclosing member keeps their calls.
+    /// node, and a field node records only the deferred calls of its
+    /// initializer, so the enclosing member keeps the others.
     fn extract_unowned_calls(
         state: &mut ExtractionState,
         declaration: TsNode<'_>,
         caller: &str,
         kind: Option<EdgeKind>,
     ) {
-        let Some(body) = declaration.child_by_field_name("body") else {
-            return;
-        };
+        if let Some(body) = declaration.child_by_field_name("body") {
+            Self::extract_unowned_member_calls(state, body, caller, kind);
+        }
+    }
+
+    fn extract_unowned_member_calls(
+        state: &mut ExtractionState,
+        body: TsNode<'_>,
+        caller: &str,
+        kind: Option<EdgeKind>,
+    ) {
         let mut cursor = body.walk();
         for member in body.named_children(&mut cursor) {
             match member.kind() {
+                "enum_body_declarations" => {
+                    Self::extract_unowned_member_calls(state, member, caller, kind);
+                }
                 "enum_constant" => {
                     if let Some(arguments) = member.child_by_field_name("arguments") {
                         Self::extract_call_sites(state, arguments, caller, kind);
                     }
                 }
                 "constant_declaration" => Self::extract_call_sites(state, member, caller, kind),
+                "field_declaration" => {
+                    let outer = std::mem::replace(&mut state.eager_calls_only, true);
+                    Self::extract_call_sites(state, member, caller, kind);
+                    state.eager_calls_only = outer;
+                }
                 _ => {}
             }
         }
