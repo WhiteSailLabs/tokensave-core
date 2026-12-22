@@ -1,5 +1,5 @@
-//! Regression tests for Java classes declared inside method bodies: local
-//! classes and anonymous classes (tokensave-dev/tokensave-cli#1437).
+//! Regression tests for local and anonymous classes in Java methods,
+//! constructors and initializers (tokensave-dev/tokensave-cli#1437 and #118).
 
 use std::fs;
 use tempfile::TempDir;
@@ -976,4 +976,100 @@ async fn java_same_line_local_class_ids_survive_a_forced_rebuild() {
         .expect("reopen fixture");
     ts.index_all().await.expect("force a rebuild");
     assert_eq!(assert_local_class_ids(&ts).await, initial);
+}
+
+#[tokio::test]
+async fn initializer_classes_own_their_calls_with_and_without_a_lambda() {
+    let source = r#"class C {
+    Object field = new Object() { void inField() { t(); } };
+    { Object o = new Object() { void inInstanceBlock() { t(); } }; }
+    static { Object o = new Object() { void inStaticBlock() { t(); } }; }
+    { class InInstanceBlock { void m() { t(); } } }
+    static { class InStaticBlock { void m() { t(); } } }
+    static void t() {}
+    { int noClass = 0; }
+}
+"#;
+    let (dir, ts) = index_source("C.java", source).await;
+    let mut expected = [
+        "field::<anonymous>::inField",
+        "<init>:2::<anonymous>::inInstanceBlock",
+        "<static_init>:3::<anonymous>::inStaticBlock",
+        "<init>:4::InInstanceBlock::m",
+        "<static_init>:5::InStaticBlock::m",
+    ]
+    .map(|suffix| format!("C.java::C::{suffix}"));
+    expected.sort();
+    for with_lambda in [false, true] {
+        if with_lambda {
+            let edited = source.replace("Object o =", "Runnable r = () -> {}; Object o =");
+            fs::write(dir.path().join("C.java"), edited).expect("add lambdas");
+            ts.sync().await.expect("sync changed initializers");
+        }
+        let mut callers = caller_names(&ts, "t").await;
+        callers.sort();
+        assert_eq!(callers, expected);
+        let nodes = ts.get_all_nodes().await.expect("indexed nodes");
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::InitBlock)
+                .count(),
+            4
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.kind == NodeKind::InnerClass)
+                .count(),
+            5
+        );
+    }
+}
+
+#[tokio::test]
+async fn nested_initializer_classes_stay_with_their_own_field_or_block() {
+    let (_dir, ts) = index_source(
+        "Outer.java",
+        r#"class Outer {
+    Object first = new Object() {
+        Object child = new Object() { void inChild() { target(); } };
+        { class Local { void call() { target(); } } }
+    }, second = new Object() { void inSecond() { target(); } };
+    static void target() {}
+}"#,
+    )
+    .await;
+    let mut callers = caller_names(&ts, "target").await;
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            "Outer.java::Outer::first::<anonymous>::<init>:3::Local::call",
+            "Outer.java::Outer::first::<anonymous>::child::<anonymous>::inChild",
+            "Outer.java::Outer::second::<anonymous>::inSecond",
+        ]
+    );
+}
+
+#[test]
+fn anonymous_initializer_keeps_direct_calls_and_contains_local_classes() {
+    let result = JavaExtractor.extract(
+        "C.java",
+        r#"class C {
+    Object field = new Object() {
+        { setup(); class Worker { void run() { work(); } } }
+    };
+    void setup() {}
+    void work() {}
+}"#,
+    );
+    let outer = node_by_qualified_name(&result, "C.java::C::field::<anonymous>");
+    let block = node_by_qualified_name(&result, "C.java::C::field::<anonymous>::<init>:2");
+    let worker = node_by_qualified_name(&result, "C.java::C::field::<anonymous>::<init>:2::Worker");
+    assert!(contains(&result, outer, block));
+    assert!(contains(&result, block, worker));
+    assert!(owns_call(&result, outer, "setup"));
+    assert!(!owns_call(&result, block, "setup"));
+    assert!(!owns_call(&result, outer, "work"));
 }

@@ -207,12 +207,11 @@ impl JavaExtractor {
             "constructor_declaration" => Self::visit_constructor(state, node),
             "field_declaration" => Self::visit_field(state, node),
             "static_initializer" => Self::visit_initializer(state, node, "<static_init>"),
-            // A block without a lambda or method reference keeps the generic walk,
-            // so classes declared in it stay under the enclosing type, not an `InitBlock`.
+            // Keep plain instance blocks out of the graph. A nested class
+            // needs an owner even when the block has no deferred calls.
             "block"
                 if node.parent().is_some_and(Self::is_type_body)
-                    && !Self::is_anonymous_member(node)
-                    && Self::contains_deferred_reference(node) =>
+                    && Self::needs_initializer_owner(node, !Self::is_anonymous_member(node)) =>
             {
                 Self::visit_initializer(state, node, "<init>");
             }
@@ -445,7 +444,7 @@ impl JavaExtractor {
         state.body_class_methods = outer_methods;
     }
 
-    /// Visits the local and anonymous classes in a method or constructor body,
+    /// Visits local and anonymous classes in a member body or initializer,
     /// scoped under that member. `extract_call_sites` skips their bodies.
     fn visit_body_classes(
         state: &mut ExtractionState,
@@ -481,7 +480,7 @@ impl JavaExtractor {
         }
     }
 
-    /// Runs `visit` with a method or constructor as the enclosing scope of
+    /// Runs `visit` with the declaring member as the enclosing scope of
     /// the classes it declares.
     fn with_owner(
         state: &mut ExtractionState,
@@ -1094,8 +1093,8 @@ impl JavaExtractor {
                     }
                     if !Self::is_anonymous_member(node) {
                         Self::extract_call_sites(state, child, &id, None);
-                        Self::visit_lambda_classes(state, child, &field_name, &id);
                     }
+                    Self::visit_body_classes(state, child, &field_name, &id);
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -1164,12 +1163,12 @@ impl JavaExtractor {
                 resolved_by: None,
             });
         }
-        Self::extract_call_sites(state, node, &id, None);
-        if node.kind() == "block" {
-            Self::visit_body_classes(state, node, &name, &id);
-        } else {
-            Self::visit_lambda_classes(state, node, &name, &id);
+        // The anonymous class already owns direct calls in its instance
+        // blocks. Only discover nested declarations in that case.
+        if !Self::is_anonymous_member(node) || node.kind() == "static_initializer" {
+            Self::extract_call_sites(state, node, &id, None);
         }
+        Self::visit_body_classes(state, node, &name, &id);
     }
 
     fn is_anonymous_member(node: TsNode<'_>) -> bool {
@@ -1178,36 +1177,22 @@ impl JavaExtractor {
             .is_some_and(|owner| owner.kind() == "object_creation_expression")
     }
 
-    fn contains_deferred_reference(node: TsNode<'_>) -> bool {
-        if matches!(node.kind(), "lambda_expression" | "method_reference") {
-            return true;
+    fn needs_initializer_owner(node: TsNode<'_>, include_deferred: bool) -> bool {
+        match node.kind() {
+            "class_declaration" => return true,
+            "class_body" => {
+                return node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "object_creation_expression")
+            }
+            "lambda_expression" | "method_reference" if include_deferred => return true,
+            _ => {}
         }
         let mut cursor = node.walk();
-        let found = node.named_children(&mut cursor).any(|child| {
-            !matches!(child.kind(), "class_declaration" | "class_body")
-                && Self::contains_deferred_reference(child)
-        });
+        let found = node
+            .named_children(&mut cursor)
+            .any(|child| Self::needs_initializer_owner(child, include_deferred));
         found
-    }
-
-    // Existing initializer coverage stays narrow. Discover body classes only
-    // below a lambda here; its nested methods then start independent walks.
-    fn visit_lambda_classes(
-        state: &mut ExtractionState,
-        node: TsNode<'_>,
-        owner_name: &str,
-        owner_id: &str,
-    ) {
-        match node.kind() {
-            "lambda_expression" => Self::visit_body_classes(state, node, owner_name, owner_id),
-            "class_declaration" | "class_body" => {}
-            _ => {
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    Self::visit_lambda_classes(state, child, owner_name, owner_id);
-                }
-            }
-        }
     }
 
     // ----------------------------
