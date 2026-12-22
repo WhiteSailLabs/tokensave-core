@@ -190,18 +190,23 @@ pub(crate) fn with_dimensions(mut ty: String, declaration: Node<'_>) -> String {
 pub(crate) struct FieldDeclaration {
     pub ty: String,
     pub is_private: bool,
+    pub is_public: bool,
     pub is_static: bool,
 }
 
 impl FieldDeclaration {
     pub fn signature(&self, name: &str) -> String {
-        let private = if self.is_private { "private " } else { "" };
+        let access = match (self.is_private, self.is_public) {
+            (true, _) => "private ",
+            (_, true) => "public ",
+            _ => "",
+        };
         let is_static = if self.is_static { "static " } else { "" };
-        format!("{private}{is_static}{} {name}", self.ty)
+        format!("{access}{is_static}{} {name}", self.ty)
     }
 }
 
-/// Read the named field's type and its private and static modifiers. The first declarator
+/// Read the named field's type and its access and static modifiers. The first declarator
 /// can be read without parsing its initializer. Later ones require the full
 /// tree because an initializer can itself contain commas.
 pub(crate) fn field_declaration(declaration: &str, name: &str) -> Option<FieldDeclaration> {
@@ -229,6 +234,7 @@ pub(crate) fn field_declaration(declaration: &str, name: &str) -> Option<FieldDe
             Some(FieldDeclaration {
                 ty: with_dimensions(type_name(ty, source.as_bytes())?, declarator),
                 is_private: has_modifier(field, "private"),
+                is_public: has_modifier(field, "public"),
                 is_static: has_modifier(field, "static"),
             })
         })

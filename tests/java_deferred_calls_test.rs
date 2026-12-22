@@ -743,3 +743,71 @@ async fn java_field_does_not_replace_a_name_that_is_not_a_field_in_scope() {
         [edge("inaccessible", "calls"), edge("typed", "uses")]
     );
 }
+
+#[tokio::test]
+async fn java_field_that_is_not_inherited_or_accessible_leaves_the_type_visible() {
+    let edges = obscuring_edges(
+        &[
+            ("p/Base.java", "package p;\npublic class Base { Tool Slot; }\n"),
+            (
+                "q/Middle.java",
+                "package q;\npublic class Middle extends p.Base {}\n",
+            ),
+            (
+                "p/Child.java",
+                "package p;\nclass Child extends q.Middle {\n    void acrossPackages() { Slot.runNow(); }\n}\n",
+            ),
+            (
+                "p/Slot.java",
+                "package p;\npublic class Slot { public static void runNow() {} }\n",
+            ),
+            (
+                "p/Tool.java",
+                "package p;\npublic class Tool { public void runNow() {} }\n",
+            ),
+            (
+                "p/Holder.java",
+                "package p;\npublic class Holder {\n    @Deprecated(since = \"public preview\") protected static Tool Mark;\n}\n",
+            ),
+            (
+                "r/Mark.java",
+                "package r;\nclass Mark { static void runNow() {} }\n",
+            ),
+            (
+                "r/User.java",
+                "package r;\nimport static p.Holder.*;\nclass User { void annotated() { Mark.runNow(); } }\n",
+            ),
+            (
+                "p/Both.java",
+                "package p;\npublic class Both {\n    public static int Pair;\n    public static class Pair extends PairBase {}\n}\n",
+            ),
+            (
+                "p/PairBase.java",
+                "package p;\npublic class PairBase { public static class Inner {} }\n",
+            ),
+            (
+                "s/Pair.java",
+                "package s;\nclass Pair { static class Inner {} }\n",
+            ),
+            (
+                "s/User.java",
+                "package s;\nimport static p.Both.Pair;\nclass User { Object both() { return (Runnable) Pair.Inner::new; } }\n",
+            ),
+        ],
+        &[
+            "::Tool::runNow",
+            "Slot.java::Slot::runNow",
+            "Mark.java::Mark::runNow",
+            "s/Pair.java::Pair::Inner",
+        ],
+    )
+    .await;
+    let edge = |source: &str, target: &str| (source.to_string(), "calls", target.to_string());
+    assert_eq!(
+        edges,
+        [
+            edge("acrossPackages", "p/Slot.java::Slot::runNow"),
+            edge("annotated", "r/Mark.java::Mark::runNow"),
+        ]
+    );
+}

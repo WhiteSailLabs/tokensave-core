@@ -564,7 +564,7 @@ impl<'a> ReferenceResolver<'a> {
                 .filter(|(node, field)| {
                     field.is_static
                         && !field.is_private
-                        && (node.visibility == Visibility::Pub
+                        && (field.is_public
                             || self.java.package(&node.file_path)
                                 == self.java.package(&owner.file_path))
                 })
@@ -589,8 +589,10 @@ impl<'a> ReferenceResolver<'a> {
         named: &[&'a Node],
     ) -> Option<(&'a Node, &FieldDeclaration)> {
         let mut visited = HashSet::new();
-        let mut pending = vec![scope];
-        while let Some(owner) = pending.pop() {
+        // Whether every type on the path from `scope` shares its package. A
+        // package-private field is not inherited through another package.
+        let mut pending = vec![(scope, true)];
+        while let Some((owner, same_package)) = pending.pop() {
             // A shared interface is pushed once per path to it; past the cap
             // the search gives up on deeper types.
             if visited.len() >= super::MAX_SCOPE_OWNER_DEPTH {
@@ -619,24 +621,25 @@ impl<'a> ReferenceResolver<'a> {
                 if inherited
                     && node.visibility == Visibility::Private
                     && owner.kind != NodeKind::Interface
-                    && (field.is_private
-                        || self.java.package(&owner.file_path)
-                            != self.java.package(&scope.file_path))
+                    && (field.is_private || !same_package)
                 {
                     continue;
                 }
                 return Some((node, field));
             }
             let hierarchy = self.java.hierarchy(owner)?;
-            pending.extend(
-                hierarchy
-                    .interfaces
-                    .iter()
-                    .rev()
-                    .filter_map(|name| self.java_type(owner, name)),
-            );
+            let interfaces = hierarchy
+                .interfaces
+                .iter()
+                .rev()
+                .filter_map(|name| self.java_type(owner, name));
             // The superclass is searched before the interfaces.
-            pending.extend(self.java_superclass(owner));
+            let supertypes = interfaces.chain(self.java_superclass(owner));
+            let package = self.java.package(&scope.file_path);
+            pending.extend(supertypes.map(|parent| {
+                let same = same_package && self.java.package(&parent.file_path) == package;
+                (parent, same)
+            }));
         }
         None
     }
@@ -711,20 +714,21 @@ impl<'a> ReferenceResolver<'a> {
                 format!("{}.{suffix}", import.name)
             }
         };
-        // A static import of an indexed field hides no type. One that names
-        // nothing indexed might be a type, so it still blocks the fallbacks.
+        // A static import that names only an indexed field hides no type. One
+        // that names a type, or nothing indexed, still blocks the fallbacks.
         let mut imports = using
             .clone()
             .filter(|import| import.name.rsplit('.').next() == Some(head))
             .filter(|import| {
                 !is_static_import(import) || {
-                    let path = imported_path(import);
-                    candidates.clone().any(|node| matches_full(node, &path))
-                        || !self.name_cache.get(head).is_some_and(|named| {
-                            named.iter().any(|node| {
-                                node.kind == NodeKind::Field && matches_full(node, &import.name)
-                            })
-                        })
+                    let named = self.name_cache.get(head);
+                    let mut denoted = named
+                        .into_iter()
+                        .flatten()
+                        .filter(|node| matches_full(node, &import.name))
+                        .peekable();
+                    denoted.peek().is_none()
+                        || denoted.any(|node| self.java.types.contains_key(node.id.as_str()))
                 }
             });
         if let Some(import) = imports.next() {
