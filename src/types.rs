@@ -625,7 +625,10 @@ impl ResolvedBy {
     /// False for the fallbacks where a same-named symbol elsewhere could be
     /// the real target: the tail of a dotted receiver call (`recv.method`,
     /// receiver type unknown), a winner picked by scoring among several
-    /// candidates, a blocklisted common name, and a build-variant copy.
+    /// candidates, a blocklisted common name, and a build-variant copy. Also
+    /// false for a typed C# or Swift receiver: extraction keeps only the last
+    /// segment of the type, so `System.Threading.Timer` can bind to a project
+    /// type named `Timer`.
     #[must_use]
     pub fn is_exact(self) -> bool {
         matches!(
@@ -640,8 +643,6 @@ impl ResolvedBy {
                 | ResolvedBy::GdscriptTypedReceiver
                 | ResolvedBy::RelativeImport
                 | ResolvedBy::WinFormsEvent
-                | ResolvedBy::CsharpTypedReceiver
-                | ResolvedBy::SwiftTypedReceiver
         )
     }
 }

@@ -155,3 +155,40 @@ async fn full_index_records_a_direct_edge_that_is_also_resolved() {
         "{old:#?}"
     );
 }
+
+/// Extraction keeps only the last segment of a receiver type, so a framework
+/// type can bind to a project type with the same name. A rename must not treat
+/// that call as certain.
+#[tokio::test]
+async fn typed_receiver_calls_stay_heuristic_for_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &[
+            (
+                "Timer.cs",
+                "class Timer {\n  public void Dispose() { }\n}\n",
+            ),
+            (
+                "Caller.cs",
+                "class Caller {\n  void Stop(System.Threading.Timer t) { t.Dispose(); }\n}\n",
+            ),
+            ("Widget.swift", "class Widget {\n  func refresh() { }\n}\n"),
+            (
+                "Caller.swift",
+                "class SwiftCaller {\n  func use(w: Kit.Widget) { w.refresh() }\n}\n",
+            ),
+        ],
+    );
+    let index = TokenSave::init(dir.path()).await.unwrap();
+    index.index_all().await.unwrap();
+    for name in ["Dispose", "refresh"] {
+        let nodes = index.get_all_nodes().await.unwrap();
+        let target = nodes.iter().find(|node| node.name == name).unwrap();
+        for edge in index.get_incoming_edges(&target.id).await.unwrap() {
+            if let Some(resolver) = edge.resolved_by {
+                assert!(!resolver.is_exact(), "{name}: {resolver:?}");
+            }
+        }
+    }
+}
