@@ -1,12 +1,13 @@
 //! Vue Options API members share the component's scope across option groups.
 use std::collections::{HashMap, HashSet};
+use std::iter;
 
 use tree_sitter::{Node, Point};
 
 use super::ExtractionState;
 use super::TypeScriptExtractor;
 use crate::extraction::vue_extractor;
-use crate::types::{Edge, EdgeKind};
+use crate::types::{Edge, EdgeKind, UnresolvedRef};
 
 fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     (0..node.named_child_count()).filter_map(move |i| node.named_child(i as u32))
@@ -49,14 +50,13 @@ fn value(entry: Node<'_>) -> Node<'_> {
 fn data_object(data: Node<'_>) -> Option<Node<'_>> {
     let body = data.child_by_field_name("body")?;
     let result = if body.kind() == "statement_block" {
-        children(body)
-            .find(|n| n.kind() == "return_statement")?
-            .named_child(0)?
+        let statement = children(body).find(|n| n.kind() == "return_statement")?;
+        children(statement).find(|n| !n.is_extra())?
     } else {
         body
     };
     let object = if result.kind() == "parenthesized_expression" {
-        result.named_child(0)?
+        children(result).find(|n| !n.is_extra())?
     } else {
         result
     };
@@ -97,8 +97,8 @@ fn handlers<'a>(state: &ExtractionState, group: &str, node: Node<'a>) -> Vec<Nod
 
 // A nested arrow inherits its receiver. Ordinary functions introduce a new
 // receiver, and Vue cannot bind a top-level arrow to the component.
-fn component_receiver(root: Node<'_>, point: Point, bound: &HashSet<usize>) -> bool {
-    let mut current = root.named_descendant_for_point_range(point, point);
+fn component_receiver(call: Node<'_>, bound: &HashSet<usize>) -> bool {
+    let mut current = call.parent();
     while let Some(node) = current {
         match node.kind() {
             "function_expression"
@@ -113,6 +113,44 @@ fn component_receiver(root: Node<'_>, point: Point, bound: &HashSet<usize>) -> b
         }
     }
     false
+}
+
+fn component_method_name<'source>(
+    source: &'source [u8],
+    root: Node<'_>,
+    reference: &UnresolvedRef,
+    bound: &HashSet<usize>,
+) -> Option<&'source str> {
+    if reference.reference_kind != EdgeKind::Calls || !reference.reference_name.starts_with("this")
+    {
+        return None;
+    }
+    let point = Point::new(reference.line as usize, reference.column as usize);
+    let start = root.named_descendant_for_point_range(point, point);
+    // Chained calls can share a start position. Match the callee of this ref
+    // before deciding whether its receiver is the component.
+    let calls = iter::successors(start, Node::parent)
+        .take_while(|node| node.start_position() == point)
+        .filter(|node| node.kind() == "call_expression");
+    for call in calls {
+        let Some(callee) = call.child_by_field_name("function") else {
+            continue;
+        };
+        if callee.utf8_text(source).ok() != Some(reference.reference_name.as_str()) {
+            continue;
+        }
+        if callee.kind() != "member_expression"
+            || callee.child_by_field_name("object")?.kind() != "this"
+            || !component_receiver(call, bound)
+        {
+            return None;
+        }
+        return callee
+            .child_by_field_name("property")?
+            .utf8_text(source)
+            .ok();
+    }
+    None
 }
 
 pub(super) fn visit(state: &mut ExtractionState, root: Node<'_>) {
@@ -195,29 +233,18 @@ pub(super) fn visit(state: &mut ExtractionState, root: Node<'_>) {
     // Resolve forward calls only after all methods in the component are known.
     let calls = state.unresolved_refs.split_off(start);
     for reference in calls {
-        if reference.reference_kind == EdgeKind::Calls {
-            if let Some(target) = reference
-                .reference_name
-                .strip_prefix("this.")
-                .and_then(|name| methods.get(name))
-                .filter(|_| {
-                    component_receiver(
-                        root,
-                        Point::new(reference.line as usize, reference.column as usize),
-                        &bound,
-                    )
-                })
-            {
-                state.edges.push(Edge {
-                    source: reference.from_node_id,
-                    target: target.clone(),
-                    kind: EdgeKind::Calls,
-                    line: Some(reference.line),
-                    resolved_by: None,
-                });
-                continue;
-            }
+        if let Some(target) = component_method_name(&state.source, root, &reference, &bound)
+            .and_then(|name| methods.get(name))
+        {
+            state.edges.push(Edge {
+                source: reference.from_node_id,
+                target: target.clone(),
+                kind: EdgeKind::Calls,
+                line: Some(reference.line),
+                resolved_by: None,
+            });
+        } else {
+            state.unresolved_refs.push(reference);
         }
-        state.unresolved_refs.push(reference);
     }
 }

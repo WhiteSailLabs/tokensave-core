@@ -9,7 +9,7 @@ use tree_sitter::{Parser, Range};
 use crate::extraction::ts_provider;
 use crate::extraction::ts_state::find_child_by_kind;
 use crate::extraction::{LanguageExtractor, TypeScriptExtractor};
-use crate::types::{generate_node_id, Edge, EdgeKind, ExtractionResult, NodeKind};
+use crate::types::{generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind};
 
 /// Extracts code graph nodes and edges from Vue single-file components.
 #[derive(Debug)]
@@ -85,6 +85,18 @@ pub(super) fn component_identity(file_path: &str) -> Option<(&str, String)> {
         0,
     );
     Some((name, id))
+}
+
+/// Whether the node belongs to a synthetic Vue component created for its file.
+/// The parent ID works even when the resolver loads the member on its own.
+pub(crate) fn is_vue_option_member(node: &Node) -> bool {
+    let Some(parent_id) = node.parent_id.as_deref() else {
+        return false;
+    };
+    Path::new(&node.file_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"))
+        && component_identity(&node.file_path).is_some_and(|(_, id)| parent_id == id)
 }
 
 fn inline_script<'a>(node: TsNode<'_>, source: &'a str) -> Option<(&'a str, Option<Range>)> {

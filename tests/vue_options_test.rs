@@ -1,4 +1,5 @@
 use tokensave_core::extraction::{LanguageExtractor, VueExtractor};
+use tokensave_core::resolution::ReferenceResolver;
 use tokensave_core::types::{EdgeKind, NodeKind};
 
 #[test]
@@ -116,6 +117,9 @@ export default {
 fn calls_for(options: &str) -> (Vec<(String, String)>, usize) {
     let source = format!("<script>export default {{ {options} }}</script>");
     let graph = VueExtractor.extract("Demo.vue", &source);
+    let resolver = ReferenceResolver::from_nodes(&graph.nodes);
+    let resolved = resolver.resolve_all(&graph.unresolved_refs);
+    let resolved_edges = resolver.create_edges(&resolved.resolved);
     let name = |id: &str| {
         graph
             .nodes
@@ -128,6 +132,7 @@ fn calls_for(options: &str) -> (Vec<(String, String)>, usize) {
     let calls = graph
         .edges
         .iter()
+        .chain(&resolved_edges)
         .filter(|e| e.kind == EdgeKind::Calls)
         .map(|e| (name(&e.source), name(&e.target)))
         .collect();
@@ -175,4 +180,60 @@ fn watch_arrays_index_only_inline_callbacks_and_handlers() {
             ("total".to_owned(), "reset".to_owned())
         ]
     );
+}
+
+#[test]
+fn watch_callbacks_are_not_resolved_as_instance_methods() {
+    let (calls, _) = calls_for(
+        "data() { return { total: 0 } }, methods: { run() { this.total() } }, watch: { total() {} }",
+    );
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+#[test]
+fn nested_property_calls_do_not_match_dotted_method_names() {
+    let (calls, _) = calls_for(
+        "data() { return { service: { save() {} } } },
+         methods: {
+             run() { this.service.save(); this.track().save() },
+             'service.save'() {},
+             track() {}
+         }",
+    );
+    assert_eq!(calls, [("run".to_owned(), "track".to_owned())]);
+}
+
+#[test]
+fn comments_do_not_hide_returned_data_fields() {
+    let source = "<script>export default {
+        data() { return /* initial state */ (/* properties */ { opened: false }) }
+    }</script>";
+    let graph = VueExtractor.extract("Demo.vue", source);
+    assert!(graph.nodes.iter().any(|node| node.name == "opened"));
+}
+
+#[test]
+fn normal_resolution_can_target_a_class_inside_the_vue_script() {
+    let source = "<script>
+        class Service { collectMetrics() {} }
+        export default {
+            methods: { run(other) { other.collectMetrics() }, collectMetrics() {} }
+        }
+    </script>";
+    let graph = VueExtractor.extract("Demo.vue", source);
+    let resolver = ReferenceResolver::from_nodes(&graph.nodes);
+    let resolved = resolver.resolve_all(&graph.unresolved_refs);
+    let [reference] = resolved.resolved.as_slice() else {
+        panic!(
+            "expected exactly one resolved call, got {:?}",
+            resolved.resolved
+        );
+    };
+    let method = graph
+        .nodes
+        .iter()
+        .find(|node| node.qualified_name == "Demo.vue::Service::collectMetrics")
+        .expect("inline class method");
+    assert_eq!(reference.original.reference_name, "other.collectMetrics");
+    assert_eq!(reference.target_node_id, method.id);
 }

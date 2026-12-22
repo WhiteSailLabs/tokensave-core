@@ -12,6 +12,7 @@ use super::constants::{
     SELF_TYPE, SWIFT_MAX_INHERITANCE_DEPTH, SWIFT_PACKAGE_MANIFEST, SWIFT_SPM_SOURCES_DIR,
     SWIFT_SPM_TESTS_DIR, SWIFT_STDLIB_METHODS, SWIFT_TYPED,
 };
+use crate::extraction::is_vue_option_member;
 use crate::extraction::swift_constants::SWIFT_TRAILING_CLOSURE_LABEL;
 use crate::types::{
     AmbiguousCall, Edge, EdgeKind, Node, NodeKind, ResolutionResult, ResolvedBy, ResolvedRef,
@@ -2725,6 +2726,10 @@ impl<'a> ReferenceResolver<'a> {
     /// associated type named by a bare type.
     fn is_candidate(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         kind_compatible(uref, &node.kind)
+            // Vue extraction binds component methods by receiver. A name match
+            // alone could rebind another receiver to one or treat a watcher as
+            // an instance method.
+            && (uref.reference_kind != EdgeKind::Calls || !is_vue_option_member(node))
             && (uref.reference_kind != EdgeKind::Reopens
                 || (node.id != uref.from_node_id
                     && !qualified_name_without_file_prefix(node)
