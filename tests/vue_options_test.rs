@@ -237,3 +237,68 @@ fn normal_resolution_can_target_a_class_inside_the_vue_script() {
     assert_eq!(reference.original.reference_name, "other.collectMetrics");
     assert_eq!(reference.target_node_id, method.id);
 }
+
+#[test]
+fn literal_brackets_link_quoted_methods_only_on_the_component() {
+    let (calls, _) = calls_for(
+        "methods: {
+             run(other, key) {
+                 this['save-draft']();
+                 other['save-draft']();
+                 this[key]();
+             },
+             'save-draft'() {}
+         }",
+    );
+    assert_eq!(calls, [("run".to_owned(), "save-draft".to_owned())]);
+}
+
+#[test]
+fn nested_computed_names_use_the_enclosing_receiver() {
+    let (calls, _) = calls_for(
+        "methods: {
+             objectMethod() { return { [this.makeKey()]() { this.foreign() } } },
+             classMethod() {
+                 return class {
+                     [this.makeKey()]() { this.foreign() }
+                     [this.makeFieldKey()] = this.foreign();
+                     static value = this.foreign();
+                     static { this.foreign() }
+                 }
+             },
+             makeKey() { return 'key' },
+             makeFieldKey() { return 'fieldKey' },
+             foreign() {}
+         }",
+    );
+    assert_eq!(
+        calls,
+        [
+            ("objectMethod".to_owned(), "makeKey".to_owned()),
+            ("classMethod".to_owned(), "makeKey".to_owned()),
+            ("classMethod".to_owned(), "makeFieldKey".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn typed_wrappers_preserve_literal_options() {
+    for expression in [
+        "{ props: ['title'] } satisfies ComponentOptions",
+        "(defineComponent(({ props: ['title'] } as const)))",
+    ] {
+        let source = format!(r#"<script lang="ts">export default {expression}</script>"#);
+        let graph = VueExtractor.extract("Demo.vue", &source);
+        let component = graph
+            .nodes
+            .iter()
+            .find(|node| node.name == "Demo")
+            .expect("component node");
+        assert!(
+            graph.nodes.iter().any(|node| node.name == "title"
+                && node.kind == NodeKind::Field
+                && node.parent_id.as_ref() == Some(&component.id)),
+            "{expression}"
+        );
+    }
+}

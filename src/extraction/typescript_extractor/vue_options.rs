@@ -13,19 +13,47 @@ fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     (0..node.named_child_count()).filter_map(move |i| node.named_child(i as u32))
 }
 
+// These expressions preserve the runtime value of their operand.
+fn unwrap_expression(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        node = match node.kind() {
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => children(node).find(|child| !child.is_extra())?,
+            "type_assertion" => children(node).filter(|child| !child.is_extra()).last()?,
+            _ => return Some(node),
+        };
+    }
+}
+
 fn options<'a>(state: &ExtractionState, export: Node<'a>) -> Option<Node<'a>> {
-    let value = export.child_by_field_name("value")?;
+    let value = unwrap_expression(export.child_by_field_name("value")?)?;
     match value.kind() {
         "object" => Some(value),
         "call_expression"
             if state.node_text(value.child_by_field_name("function")?) == "defineComponent" =>
         {
             children(value.child_by_field_name("arguments")?)
-                .find(|n| n.kind() != "comment")
+                .find(|child| !child.is_extra())
+                .and_then(unwrap_expression)
                 .filter(|n| n.kind() == "object")
         }
         _ => None,
     }
+}
+
+fn property_name<'source>(name: Node<'_>, source: &'source [u8]) -> Option<&'source str> {
+    let text = name.utf8_text(source).ok()?;
+    match name.kind() {
+        "property_identifier" | "shorthand_property_identifier" => Some(text),
+        "string" => {
+            let quote = text.chars().next()?;
+            text.strip_prefix(quote)?.strip_suffix(quote)
+        }
+        _ => None,
+    }
+    .filter(|name| !name.is_empty())
 }
 
 fn key(state: &ExtractionState, entry: Node<'_>) -> Option<String> {
@@ -35,12 +63,7 @@ fn key(state: &ExtractionState, entry: Node<'_>) -> Option<String> {
         "shorthand_property_identifier" | "string" => entry,
         _ => return None,
     };
-    match name.kind() {
-        "property_identifier" | "shorthand_property_identifier" => Some(state.node_text(name)),
-        "string" => Some(state.node_text(name).trim_matches(['\'', '"']).to_owned()),
-        _ => None,
-    }
-    .filter(|s| !s.is_empty())
+    property_name(name, &state.source).map(str::to_owned)
 }
 
 fn value(entry: Node<'_>) -> Node<'_> {
@@ -55,11 +78,7 @@ fn data_object(data: Node<'_>) -> Option<Node<'_>> {
     } else {
         body
     };
-    let object = if result.kind() == "parenthesized_expression" {
-        children(result).find(|n| !n.is_extra())?
-    } else {
-        result
-    };
+    let object = unwrap_expression(result)?;
     (object.kind() == "object").then_some(object)
 }
 
@@ -98,19 +117,23 @@ fn handlers<'a>(state: &ExtractionState, group: &str, node: Node<'a>) -> Vec<Nod
 // A nested arrow inherits its receiver. Ordinary functions introduce a new
 // receiver, and Vue cannot bind a top-level arrow to the component.
 fn component_receiver(call: Node<'_>, bound: &HashSet<usize>) -> bool {
-    let mut current = call.parent();
-    while let Some(node) = current {
+    let mut child = call;
+    while let Some(node) = child.parent() {
         match node.kind() {
+            // A computed name is evaluated before the method or field
+            // initializer gains its own receiver.
+            "method_definition" | "field_definition" | "public_field_definition"
+                if child.kind() == "computed_property_name" => {}
             "function_expression"
             | "function_declaration"
             | "function"
             | "method_definition"
             | "generator_function"
-            | "generator_function_declaration"
-            | "class"
-            | "class_declaration" => return bound.contains(&node.id()),
-            _ => current = node.parent(),
+            | "generator_function_declaration" => return bound.contains(&node.id()),
+            "field_definition" | "public_field_definition" | "class_static_block" => return false,
+            _ => {}
         }
+        child = node;
     }
     false
 }
@@ -121,8 +144,7 @@ fn component_method_name<'source>(
     reference: &UnresolvedRef,
     bound: &HashSet<usize>,
 ) -> Option<&'source str> {
-    if reference.reference_kind != EdgeKind::Calls || !reference.reference_name.starts_with("this")
-    {
+    if reference.reference_kind != EdgeKind::Calls || !reference.reference_name.contains("this") {
         return None;
     }
     let point = Point::new(reference.line as usize, reference.column as usize);
@@ -139,16 +161,20 @@ fn component_method_name<'source>(
         if callee.utf8_text(source).ok() != Some(reference.reference_name.as_str()) {
             continue;
         }
-        if callee.kind() != "member_expression"
-            || callee.child_by_field_name("object")?.kind() != "this"
-            || !component_receiver(call, bound)
-        {
+        let callee = unwrap_expression(callee)?;
+        let receiver = unwrap_expression(callee.child_by_field_name("object")?)?;
+        if receiver.kind() != "this" || !component_receiver(call, bound) {
             return None;
         }
-        return callee
-            .child_by_field_name("property")?
-            .utf8_text(source)
-            .ok();
+        let name = match callee.kind() {
+            "member_expression" => callee.child_by_field_name("property")?,
+            "subscript_expression" => {
+                let index = unwrap_expression(callee.child_by_field_name("index")?)?;
+                (index.kind() == "string").then_some(index)?
+            }
+            _ => return None,
+        };
+        return property_name(name, source);
     }
     None
 }
