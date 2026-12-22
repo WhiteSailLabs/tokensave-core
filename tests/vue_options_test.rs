@@ -112,3 +112,67 @@ export default {
         .iter()
         .any(|r| r.reference_name == "this.track"));
 }
+
+fn calls_for(options: &str) -> (Vec<(String, String)>, usize) {
+    let source = format!("<script>export default {{ {options} }}</script>");
+    let graph = VueExtractor.extract("Demo.vue", &source);
+    let name = |id: &str| {
+        graph
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .expect("edge endpoint")
+            .name
+            .clone()
+    };
+    let calls = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .map(|e| (name(&e.source), name(&e.target)))
+        .collect();
+    let pending = graph
+        .unresolved_refs
+        .iter()
+        .filter(|r| r.reference_name == "this.track")
+        .count();
+    (calls, pending)
+}
+
+#[test]
+fn this_follows_lexical_arrows_but_not_nested_functions() {
+    let (calls, pending) = calls_for("methods: { run(other) { function invoke() { this.track() } invoke.call(other); queue(() => this.track()) }, track() {}, detached: () => this.track() }");
+    assert_eq!(calls, [("run".to_owned(), "track".to_owned())]);
+    assert_eq!(pending, 2);
+}
+
+#[test]
+fn same_line_computed_and_watcher_have_distinct_endpoints() {
+    let graph = VueExtractor.extract("Demo.vue", "<script>export default { computed: { total() { return this.count() } }, watch: { total() { this.refresh() } }, methods: { count() {}, refresh() {} } }</script>");
+    let totals: Vec<_> = graph.nodes.iter().filter(|n| n.name == "total").collect();
+    assert_eq!(totals.len(), 2);
+    assert_ne!(totals[0].id, totals[1].id);
+    for (node, target) in totals.iter().zip(["count", "refresh"]) {
+        let callee = graph
+            .nodes
+            .iter()
+            .find(|n| n.name == target)
+            .expect("method");
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Calls && e.source == node.id && e.target == callee.id));
+    }
+}
+
+#[test]
+fn watch_arrays_index_only_inline_callbacks_and_handlers() {
+    let (calls, _) = calls_for("watch: { total: [function () { this.refresh() }, { handler() { this.reset() }, extra() { this.refresh() } }, 'reset', ...others] }, methods: { refresh() {}, reset() {} }");
+    assert_eq!(
+        calls,
+        [
+            ("total".to_owned(), "refresh".to_owned()),
+            ("total".to_owned(), "reset".to_owned())
+        ]
+    );
+}

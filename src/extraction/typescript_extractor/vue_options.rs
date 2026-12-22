@@ -1,7 +1,7 @@
 //! Vue Options API members share the component's scope across option groups.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use tree_sitter::Node;
+use tree_sitter::{Node, Point};
 
 use super::ExtractionState;
 use super::TypeScriptExtractor;
@@ -70,15 +70,49 @@ fn is_function(node: Node<'_>) -> bool {
     )
 }
 
-fn is_handler(state: &ExtractionState, group: &str, node: Node<'_>) -> bool {
-    is_function(node)
-        || (node.kind() == "object"
-            && children(node).any(|item| {
-                matches!(
+fn handlers<'a>(state: &ExtractionState, group: &str, node: Node<'a>) -> Vec<Node<'a>> {
+    let mut result = Vec::new();
+    let mut collect = |callback: Node<'a>| {
+        if is_function(callback) {
+            result.push(callback);
+        } else if callback.kind() == "object" {
+            for item in children(callback) {
+                if matches!(
                     (group, key(state, item).as_deref()),
                     ("watch", Some("handler")) | ("computed", Some("get" | "set"))
                 ) && is_function(value(item))
-            }))
+                {
+                    result.push(value(item));
+                }
+            }
+        }
+    };
+    if group == "watch" && node.kind() == "array" {
+        children(node).for_each(collect);
+    } else {
+        collect(node);
+    }
+    result
+}
+
+// A nested arrow inherits its receiver. Ordinary functions introduce a new
+// receiver, and Vue cannot bind a top-level arrow to the component.
+fn component_receiver(root: Node<'_>, point: Point, bound: &HashSet<usize>) -> bool {
+    let mut current = root.named_descendant_for_point_range(point, point);
+    while let Some(node) = current {
+        match node.kind() {
+            "function_expression"
+            | "function_declaration"
+            | "function"
+            | "method_definition"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "class"
+            | "class_declaration" => return bound.contains(&node.id()),
+            _ => current = node.parent(),
+        }
+    }
+    false
 }
 
 pub(super) fn visit(state: &mut ExtractionState, root: Node<'_>) {
@@ -94,6 +128,7 @@ pub(super) fn visit(state: &mut ExtractionState, root: Node<'_>) {
     state.node_stack.push((name.to_owned(), component.clone()));
     let start = state.unresolved_refs.len();
     let mut methods = HashMap::new();
+    let mut bound = HashSet::new();
     for group in children(object) {
         let Some(label) = key(state, group) else {
             continue;
@@ -116,12 +151,20 @@ pub(super) fn visit(state: &mut ExtractionState, root: Node<'_>) {
             };
             let index = state.nodes.len();
             if fields {
-                TypeScriptExtractor::named_field(state, entry, member);
+                TypeScriptExtractor::named_field(state, entry, member, Some(&label));
             } else {
-                if !is_handler(state, &label, value(entry)) {
+                let callbacks = handlers(state, &label, value(entry));
+                if callbacks.is_empty() {
                     continue;
                 }
-                let id = TypeScriptExtractor::named_method(state, entry, member.clone());
+                bound.extend(
+                    callbacks
+                        .iter()
+                        .filter(|n| n.kind() != "arrow_function")
+                        .map(Node::id),
+                );
+                let id =
+                    TypeScriptExtractor::named_method(state, entry, member.clone(), Some(&label));
                 if entry.kind() == "pair" {
                     // A pair has no body field. Keep the signature compact even
                     // when the value contains a full getter and setter.
@@ -137,7 +180,9 @@ pub(super) fn visit(state: &mut ExtractionState, root: Node<'_>) {
                     );
                     state.nodes[index].is_async =
                         TypeScriptExtractor::has_child_kind(function, "async");
-                    TypeScriptExtractor::extract_call_sites(state, function, &id);
+                    for callback in callbacks {
+                        TypeScriptExtractor::extract_call_sites(state, callback, &id);
+                    }
                 }
                 if label == "methods" {
                     methods.insert(member, id);
@@ -155,6 +200,13 @@ pub(super) fn visit(state: &mut ExtractionState, root: Node<'_>) {
                 .reference_name
                 .strip_prefix("this.")
                 .and_then(|name| methods.get(name))
+                .filter(|_| {
+                    component_receiver(
+                        root,
+                        Point::new(reference.line as usize, reference.column as usize),
+                        &bound,
+                    )
+                })
             {
                 state.edges.push(Edge {
                     source: reference.from_node_id,
