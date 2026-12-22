@@ -11,6 +11,8 @@ const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
+/// Set to `1` while the index holds a detached checkout that no branch names.
+pub(super) const UNNAMED_CHECKOUT_METADATA: &str = "unnamed_checkout";
 const JAVA_CALL_EVIDENCE_REVISION: &str = "5";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
@@ -1096,6 +1098,7 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.name_unnamed_index().await?;
         self.db
             .set_metadata(RESOLUTION_PENDING_METADATA, "0")
             .await?;
@@ -2530,6 +2533,7 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.name_unnamed_index().await?;
         if mark_resolution_pending {
             self.db
                 .set_metadata(RESOLUTION_PENDING_METADATA, "0")
@@ -2599,6 +2603,26 @@ impl TokenSave {
     /// Compatibility entry point for the former build-output exclusion warning.
     pub fn warn_tracked_ambiguous_excludes(&self) -> Option<String> {
         None
+    }
+
+    /// Records the default branch for an index that began on a detached HEAD,
+    /// once a complete pass has indexed that branch. Tracking other branches
+    /// needs a named default to copy from.
+    async fn name_unnamed_index(&self) -> Result<()> {
+        let Some(active) = self.active_branch.as_deref() else {
+            return Ok(());
+        };
+        let unnamed = self.db.get_metadata(UNNAMED_CHECKOUT_METADATA).await?;
+        if unnamed.as_deref() != Some("1")
+            || crate::branch::detect_default_branch(&self.project_root).as_deref() != Some(active)
+        {
+            return Ok(());
+        }
+        let dir = get_tokensave_dir(&self.project_root);
+        if branch_meta::load_branch_meta(&dir).is_none() {
+            branch_meta::save_branch_meta(&dir, &branch_meta::BranchMeta::new(active))?;
+        }
+        self.db.set_metadata(UNNAMED_CHECKOUT_METADATA, "0").await
     }
 
     /// Advances `last_synced_at` on the branch this handle serves.

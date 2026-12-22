@@ -62,7 +62,7 @@ async fn divergent_detached_head_is_not_published_as_the_default_branch() {
     assert!(names(&detached).await.contains(&"pinned_only".to_string()));
     drop(detached);
 
-    // Attached again, the explicit name stays refused and a sync refreshes
+    // Attached again, the explicit name stays refused until a sync refreshes
     // the single index from the branch.
     git(root, &["switch", "-q", "main"]);
     assert!(TokenSave::open_read_only(root, Some("main")).await.is_err());
@@ -105,4 +105,57 @@ async fn divergent_detached_init_drops_metadata_of_an_earlier_index() {
     commit(root, "pub fn pinned_only() {}\n");
     drop(TokenSave::init(root).await.expect("init detached"));
     assert!(load_branch_meta(&get_tokensave_dir(root)).is_none());
+}
+
+#[tokio::test]
+async fn detached_handle_refuses_to_index_a_branch_checked_out_later() {
+    let dir = detached_repository();
+    let root = dir.path();
+    commit(root, "pub fn pinned_only() {}\n");
+    let ts = TokenSave::init(root).await.expect("init");
+    ts.index_all().await.expect("index");
+
+    git(root, &["switch", "-q", "main"]);
+    let error = ts.sync().await.err().expect("the checkout changed");
+    assert!(error.to_string().contains("Git branch changed"), "{error}");
+}
+
+#[tokio::test]
+async fn syncing_the_default_branch_names_the_index_and_enables_tracking() {
+    let dir = detached_repository();
+    let root = dir.path();
+    commit(root, "pub fn pinned_only() {}\n");
+    let ts = TokenSave::init(root).await.expect("init");
+    ts.index_all().await.expect("index");
+    drop(ts);
+
+    git(root, &["switch", "-q", "main"]);
+    let ts = TokenSave::open(root).await.expect("open main");
+    ts.sync().await.expect("sync main");
+    ts.sync().await.expect("sync main again on the same handle");
+    drop(ts);
+
+    git(root, &["switch", "-q", "-c", "feature"]);
+    commit(root, "pub fn on_feature() {}\n");
+    let ts = TokenSave::open(root).await.expect("open feature");
+    ts.sync().await.expect("sync feature");
+    drop(ts);
+    let main = TokenSave::open_read_only(root, Some("main"))
+        .await
+        .expect("main is named");
+    let names = names(&main).await;
+    assert!(names.contains(&"on_main".to_string()), "{names:?}");
+    assert!(!names.contains(&"on_feature".to_string()), "{names:?}");
+}
+
+#[tokio::test]
+async fn detached_reinit_keeps_metadata_when_no_default_branch_is_known() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "trunk"]);
+    commit(root, "pub fn on_trunk() {}\n");
+    drop(TokenSave::init(root).await.expect("init on trunk"));
+    git(root, &["checkout", "-q", "--detach"]);
+    drop(TokenSave::init(root).await.expect("init detached"));
+    assert!(load_branch_meta(&get_tokensave_dir(root)).is_some());
 }

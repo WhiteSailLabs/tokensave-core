@@ -212,8 +212,10 @@ impl TokenSave {
         let tokensave_dir = get_tokensave_dir(project_root);
         if let Some(name) = branch::initial_index_branch(project_root) {
             let _ = branch_meta::save_branch_meta(&tokensave_dir, &BranchMeta::new(&name));
-        } else {
+        } else if branch::detect_default_branch(project_root).is_some() {
             branch_meta::remove_branch_meta(&tokensave_dir)?;
+            db.set_metadata(indexing::UNNAMED_CHECKOUT_METADATA, "1")
+                .await?;
         }
 
         Ok(Self {
