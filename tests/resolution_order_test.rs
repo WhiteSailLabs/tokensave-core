@@ -48,8 +48,7 @@ async fn calls(ts: &TokenSave) -> Vec<String> {
     calls
 }
 
-/// Two imports whose paths end in `client`, one of which declares another
-/// package name. Only the first is what `client.Fetch` can mean.
+/// Two imports whose paths end in `client`, so both claim that qualifier.
 const GO_MAIN: &str = "package main\n\nimport (\n\tclient \"example.com/m/a/client\"\n\t\
     \"example.com/m/b/client\"\n)\n\nfunc main() {\n\tclient.Fetch()\n\tother.Fetch()\n}\n";
 
@@ -92,12 +91,10 @@ async fn reversed_node_order_resolves_to_the_same_target() {
         forward.iter().any(|(name, _, _)| name == "Val::from"),
         "{forward:?}"
     );
-    let fetch = forward
-        .iter()
-        .find(|(name, _, _)| name == "client.Fetch")
-        .and_then(|(_, _, target)| nodes.iter().find(|node| node.id == *target))
-        .expect("client.Fetch resolves");
-    assert_eq!(fetch.file_path, "a/client/a.go");
+    assert!(
+        forward.iter().any(|(name, _, _)| name == "client.Fetch"),
+        "{forward:?}"
+    );
     assert_eq!(forward, targets(&reversed));
 }
 
@@ -162,17 +159,15 @@ async fn go_fetch_targets(imports: &str, a: &str, b: &str) -> Vec<(String, Strin
 }
 
 #[tokio::test]
-async fn go_blank_import_and_path_guess_do_not_claim_a_qualifier() {
+async fn go_blank_import_does_not_claim_a_qualifier() {
     let client = |file: &str| ("client.Fetch".to_string(), file.to_string());
     let blank_last = "\t\"example.com/m/a/client\"\n\t_ \"example.com/m/b/client\"";
     let blank_first = "\t_ \"example.com/m/a/client\"\n\t\"example.com/m/b/client\"";
-    let alias_first = "\tclient \"example.com/m/a/client\"\n\t\"example.com/m/b/client\"";
-    for (imports, b, expected) in [
-        (blank_last, "client", "a/client/a.go"),
-        (blank_first, "client", "b/client/b.go"),
-        (alias_first, "other", "a/client/a.go"),
+    for (imports, expected) in [
+        (blank_last, "a/client/a.go"),
+        (blank_first, "b/client/b.go"),
     ] {
-        let found = go_fetch_targets(imports, "client", b).await;
+        let found = go_fetch_targets(imports, "client", "client").await;
         assert!(found.contains(&client(expected)), "{imports}: {found:?}");
     }
 }

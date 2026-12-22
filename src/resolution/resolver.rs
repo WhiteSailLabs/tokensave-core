@@ -967,11 +967,7 @@ impl<'a> ReferenceResolver<'a> {
         // in-scope qualifier (alias, or the package identifier derived from the
         // import path — handling `/vN` versioned paths) -> the full import path.
         let mut go_import_qualifiers: HashMap<String, HashMap<String, String>> = HashMap::new();
-        // An alias is certain, while a name taken from the path is a guess: the
-        // package there may declare another one. Aliases go last to replace it.
-        let is_alias = |node: &&&Node| node.name.contains(" as ");
-        let guesses = ordered.iter().filter(|node| !is_alias(node));
-        for &node in guesses.chain(ordered.iter().filter(is_alias)) {
+        for &node in &ordered {
             if node.kind != NodeKind::Use || lang_from_path(&node.file_path) != "go" {
                 continue;
             }
