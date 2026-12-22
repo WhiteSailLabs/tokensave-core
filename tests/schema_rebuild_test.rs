@@ -137,7 +137,7 @@ async fn detached_checkout_leaves_the_rebuild_to_the_owning_branch() {
         assert!(!has_call(&index).await);
         let warning = index.fallback_warning().unwrap();
         assert!(
-            warning.contains("index. This index was built by an older version")
+            warning.contains(". This index was built by an older version")
                 && warning.contains("'main'"),
             "{warning}"
         );

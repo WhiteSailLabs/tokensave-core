@@ -12,8 +12,6 @@ const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
 const JAVA_CALL_EVIDENCE_REVISION: &str = "5";
-/// Set to `1` while the index holds a detached checkout that no branch names.
-pub(super) const UNNAMED_CHECKOUT_METADATA: &str = "unnamed_checkout";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -650,6 +648,9 @@ struct StreamedResolution {
     attempted: usize,
     attempted_refs: Vec<AmbiguityRefKey>,
 }
+
+/// Set to `1` while the index holds a detached checkout that no branch names.
+pub(super) const UNNAMED_CHECKOUT_METADATA: &str = "unnamed_checkout";
 
 impl TokenSave {
     /// Builds `Doc` nodes and `Documents` edges for companion documentation.
