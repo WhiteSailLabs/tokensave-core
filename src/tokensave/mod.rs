@@ -545,15 +545,34 @@ impl TokenSave {
 
         // Another process that is syncing holds the lock a rebuild needs. Serve
         // the graph as it is; the next open rebuilds it.
-        rebuild_outdated &= recovery_lock.is_some() || !sync_in_progress(project_root);
-        if rebuild_outdated || recover_interrupted {
+        let mut rebuild_lock = recovery_lock;
+        if rebuild_outdated && rebuild_lock.is_none() {
+            rebuild_lock = try_acquire_sync_lock(project_root).ok();
+        }
+        if rebuild_outdated && !recover_interrupted && rebuild_lock.is_some() {
+            // The previous lock holder may have finished this rebuild.
+            rebuild_outdated = ts
+                .db
+                .get_metadata(crate::db::migrations::REBUILD_PENDING_METADATA)
+                .await?
+                .as_deref()
+                == Some("1");
+            // A manifest error stops the rebuild before it touches the graph.
+            // The old graph still answers, so do not fail every open for it.
+            if rebuild_outdated {
+                if let Err(e) = ts.validate_manifest() {
+                    eprintln!(
+                        "[tokensave] warning: this index was built by an older version and \
+                         cannot be rebuilt yet: {e}"
+                    );
+                    rebuild_outdated = false;
+                }
+            }
+        }
+        if let Some(lock) = rebuild_lock.filter(|_| rebuild_outdated || recover_interrupted) {
             eprintln!(
                 "[tokensave] schema changed or operation interrupted — performing full re-index…"
             );
-            let lock = match recovery_lock {
-                Some(lock) => lock,
-                None => try_acquire_sync_lock(project_root)?,
-            };
             ts.index_all_with_lock(
                 |current, total, file| {
                     eprintln!("[tokensave] re-indexing [{current}/{total}] {file}");

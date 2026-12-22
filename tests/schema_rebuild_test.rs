@@ -191,3 +191,21 @@ async fn untracked_branch_keeps_working_from_an_outdated_index() {
     git(root, &["checkout", "-q", "main"]);
     assert!(has_call(&TokenSave::open(root).await.unwrap()).await);
 }
+
+#[tokio::test]
+async fn a_broken_manifest_delays_the_rebuild_instead_of_failing_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root).await;
+    make_outdated(default_database(root)).await;
+    let manifest = root.join(".tokensave/project.json");
+    std::fs::write(&manifest, "{ not json").unwrap();
+
+    for _ in 0..2 {
+        let index = TokenSave::open(root).await.unwrap();
+        assert!(!has_call(&index).await);
+    }
+
+    std::fs::remove_file(&manifest).unwrap();
+    assert!(has_call(&TokenSave::open(root).await.unwrap()).await);
+}
