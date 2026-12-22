@@ -375,11 +375,20 @@ impl Database {
 
     /// Opens a connection for an isolated write transaction. Readers using
     /// `conn()` keep seeing the committed graph while this connection writes.
+    /// `PRAGMA query_only` set on `conn()` applies to it as well.
     pub(super) async fn isolated_writer(&self) -> Result<Connection> {
         let conn = self.database.connect()?;
         conn.busy_timeout(busy_timeout())?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
             .await?;
+        let mut rows = self.conn.query("PRAGMA query_only", ()).await?;
+        let query_only = match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? != 0,
+            None => false,
+        };
+        if query_only {
+            conn.execute_batch("PRAGMA query_only = ON;").await?;
+        }
         Ok(conn)
     }
 

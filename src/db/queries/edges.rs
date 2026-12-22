@@ -25,6 +25,35 @@ fn delete_resolved_edges_for_keys_sql() -> String {
     format!("DELETE FROM edges WHERE also_direct = 0 AND {RESOLVED_EDGES_FOR_KEYS}")
 }
 
+/// Key text bound in one statement. `SQLite` refuses values over 1 GB, and JSON
+/// escaping can make a string six times longer.
+const SITE_KEY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// A call site as an invalidation key: (caller id, line, edge kind, callee).
+type SiteKey<'a> = (&'a str, u32, &'a str, &'a str);
+
+/// Splits `keys` into runs of at most `max_bytes` of text, or of one key when
+/// that key alone is longer.
+fn site_key_batches<'k, 's>(
+    mut keys: &'k [SiteKey<'s>],
+    max_bytes: usize,
+) -> impl Iterator<Item = &'k [SiteKey<'s>]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0usize;
+        let fitting = keys
+            .iter()
+            .take_while(|(source, _, kind, name)| {
+                // The rest covers the line number and the JSON punctuation.
+                bytes = bytes.saturating_add(source.len() + kind.len() + name.len() + 24);
+                bytes <= max_bytes
+            })
+            .count();
+        let (batch, rest) = keys.split_at(fitting.max(1).min(keys.len()));
+        keys = rest;
+        (!batch.is_empty()).then_some(batch)
+    })
+}
+
 /// Remove the resolver's provenance while keeping the direct edge in place.
 async fn clear_overlapping_resolution(
     conn: &libsql::Connection,
@@ -2503,7 +2532,7 @@ impl Database {
         if sites.is_empty() {
             return Ok(0);
         }
-        let mut keys: Vec<_> = sites
+        let mut keys: Vec<SiteKey<'_>> = sites
             .iter()
             .map(|(source, line, name)| {
                 (
@@ -2516,18 +2545,20 @@ impl Database {
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        let json = serde_json::to_string(&keys)?;
-        drop(keys);
 
         let _write_guard = self.lock_writes().await;
         let conn = self.isolated_writer().await?;
         let tx = conn
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
-        clear_overlapping_resolution(&tx, RESOLVED_EDGES_FOR_KEYS, params![json.as_str()]).await?;
-        let deleted = tx
-            .execute(&delete_resolved_edges_for_keys_sql(), params![json])
-            .await?;
+        let delete = delete_resolved_edges_for_keys_sql();
+        let mut deleted = 0u64;
+        for batch in site_key_batches(&keys, SITE_KEY_BATCH_BYTES) {
+            let json = serde_json::to_string(batch)?;
+            clear_overlapping_resolution(&tx, RESOLVED_EDGES_FOR_KEYS, params![json.as_str()])
+                .await?;
+            deleted = deleted.saturating_add(tx.execute(&delete, params![json]).await?);
+        }
         tx.commit().await?;
         Ok(deleted)
     }
@@ -2952,6 +2983,56 @@ mod invalidation_tests {
             db.delete_call_edges_at_sites_counted(&sites).await.unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_respect_query_only() {
+        let (_dir, db) = fixture().await;
+        let before = edges(&db).await;
+        let sites = [("c".into(), 3, "run".into())];
+        db.conn()
+            .execute_batch("PRAGMA query_only = ON;")
+            .await
+            .unwrap();
+        assert!(db.delete_call_edges_at_sites(&sites).await.is_err());
+        assert_eq!(edges(&db).await, before);
+
+        db.conn()
+            .execute_batch("PRAGMA query_only = OFF;")
+            .await
+            .unwrap();
+        db.delete_call_edges_at_sites(&sites).await.unwrap();
+        assert_ne!(edges(&db).await, before);
+    }
+
+    #[test]
+    fn site_key_batches_are_bounded_and_complete() {
+        let long = "x".repeat(200);
+        let keys: Vec<SiteKey<'_>> = vec![
+            ("a", 1, "calls", "f"),
+            ("a", 2, "calls", "f"),
+            ("a", 3, "calls", &long),
+            ("b", 1, "calls", "f"),
+        ];
+        let batches: Vec<_> = site_key_batches(&keys, 70).collect();
+        let sizes: Vec<_> = batches.iter().map(|batch| batch.len()).collect();
+        assert_eq!(sizes, [2, 1, 1]);
+        assert_eq!(batches.concat(), keys);
+        assert_eq!(site_key_batches(&[], 70).count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_are_deleted_across_batches() {
+        let (_dir, db) = fixture().await;
+        // The matching site sorts last, behind more than one batch of others.
+        let filler = "x".repeat(SITE_KEY_BATCH_BYTES / 4);
+        let mut sites: Vec<_> = (0..6)
+            .map(|line| ("a".into(), line, filler.clone()))
+            .collect();
+        sites.push(("c".into(), 3, "run".into()));
+        assert!(db.delete_call_edges_at_sites_counted(&sites).await.unwrap() > 0);
+        let left = edges(&db).await;
+        assert!(!left.contains(&row("c", "run1", "calls", 3)));
     }
 
     #[tokio::test]
