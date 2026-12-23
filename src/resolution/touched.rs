@@ -174,7 +174,7 @@ impl TouchedSet {
             || (self.java_changed && super::resolver::lang_from_path(file_path) == "java")
             || self.names.contains(reference_name)
             || reference_name.strip_prefix(super::SMARTY_FILE).is_some_and(|path| self.names.contains(path))
-            || self.names.contains(super::simple_ref_name(reference_name))
+            || self.names.contains(super::target_ref_name(reference_name))
             || (self.csharp_changed
                 && super::resolver::xaml_reference_name(file_path, reference_name)
                     .and_then(|name| name.split_once("::"))

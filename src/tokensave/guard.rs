@@ -716,6 +716,7 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         std::process::Command::new("kill")
+            .stdin(std::process::Stdio::null())
             .args(["-0", &pid.to_string()])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -725,6 +726,7 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         std::process::Command::new("tasklist")
+            .stdin(std::process::Stdio::null())
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -796,9 +798,22 @@ impl TokenSave {
         borrowed_index_owner(
             &meta,
             self.active_branch.as_deref(),
-            self.serving_branch.as_deref(),
+            self.owning_branch(&meta).as_deref(),
         )
         .map(str::to_owned)
+    }
+
+    /// The branch whose database is open. A handle opened before the project
+    /// had branch metadata knows no branch, so look its database up: another
+    /// process can name it while the handle stays open.
+    fn owning_branch(&self, meta: &branch_meta::BranchMeta) -> Option<String> {
+        self.serving_branch.clone().or_else(|| {
+            let open = self.dirty_database_name();
+            meta.branches
+                .iter()
+                .find(|(_, entry)| entry.db_file == open)
+                .map(|(name, _)| name.clone())
+        })
     }
 
     /// Refuses a write that would put one checkout into the index of another.
@@ -823,7 +838,7 @@ impl TokenSave {
         if let Some(owner) = borrowed_index_owner(
             &meta,
             self.active_branch.as_deref(),
-            self.serving_branch.as_deref(),
+            self.owning_branch(&meta).as_deref(),
         ) {
             return Err(borrowed_index_refusal(self.active_branch.as_deref(), owner));
         }

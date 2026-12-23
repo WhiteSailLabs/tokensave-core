@@ -205,13 +205,17 @@ impl TokenSave {
         let db_path = get_tokensave_dir(project_root).join("tokensave.db");
         let (db, _migrated) = Database::initialize(&db_path).await?;
 
-        // Bootstrap branch metadata if we can detect a default branch
+        // Bootstrap branch metadata if a branch describes the indexed files. A
+        // detached HEAD away from the default branch gets a single unnamed
+        // index: metadata left by an earlier index would name it (#57).
         let active_branch = branch::current_branch(project_root);
-        let default_branch =
-            branch::detect_default_branch(project_root).or_else(|| active_branch.clone());
-        if let Some(ref default) = default_branch {
-            let meta = BranchMeta::new(default);
-            let _ = branch_meta::save_branch_meta(&get_tokensave_dir(project_root), &meta);
+        let tokensave_dir = get_tokensave_dir(project_root);
+        if let Some(name) = branch::initial_index_branch(project_root) {
+            let _ = branch_meta::save_branch_meta(&tokensave_dir, &BranchMeta::new(&name));
+        } else if branch::detect_default_branch(project_root).is_some() {
+            branch_meta::remove_branch_meta(&tokensave_dir)?;
+            db.set_metadata(indexing::UNNAMED_CHECKOUT_METADATA, "1")
+                .await?;
         }
 
         Ok(Self {
@@ -406,8 +410,8 @@ impl TokenSave {
         let crashed = has_dirty_sentinel(project_root, &database);
 
         // Corruption must preserve the database, including user-authored state.
-        let open_result = Database::open_with_migration_version(&db_path).await;
-        let (db, migrated_from) = match open_result {
+        let open_result = Database::open(&db_path).await;
+        let (db, _) = match open_result {
             Ok(pair) => pair,
             Err(e) if crate::db::compatibility::is_refusal(&e) => return Err(e),
             Err(e) if Database::is_corruption_error(&e) => {
@@ -466,8 +470,28 @@ impl TokenSave {
             }
             Err(e) => return Err(e),
         };
-        let schema_requires_reindex =
-            migrated_from.is_some_and(crate::db::migrations::requires_reindex);
+        let borrowed = serving_branch.is_some() && serving_branch != active_branch;
+        let mut rebuild_outdated = db
+            .get_metadata(crate::db::migrations::REBUILD_PENDING_METADATA)
+            .await?
+            .as_deref()
+            == Some("1");
+        // The rebuild reads this checkout, so an index that belongs to another
+        // branch waits for that branch and serves its old graph until then.
+        if rebuild_outdated && borrowed {
+            rebuild_outdated = false;
+            if let (Some(warning), Some(owner)) =
+                (fallback_warning.as_mut(), serving_branch.as_deref())
+            {
+                if !warning.ends_with('.') {
+                    warning.push('.');
+                }
+                warning.push_str(&format!(
+                    " This index was built by an older version, so its results may be \
+                     incomplete. Check out '{owner}' and run `tokensave sync` to rebuild it."
+                ));
+            }
+        }
 
         // Never turn I/O or lock failures into a corruption verdict. Keep the
         // sentinel until the complete source-derived graph has been rebuilt.
@@ -486,10 +510,7 @@ impl TokenSave {
         if let Some(message) = interrupted_check_message(crashed, recover_interrupted) {
             eprintln!("{message}");
         }
-        if (recover_interrupted || schema_requires_reindex)
-            && serving_branch.is_some()
-            && serving_branch != active_branch
-        {
+        if recover_interrupted && borrowed {
             return Err(TokenSaveError::Config {
                 message: "Cannot rebuild a borrowed branch database from the current checkout. \
                     Check out its owning branch and retry recovery; the dirty sentinel is preserved."
@@ -526,14 +547,36 @@ impl TokenSave {
             fallback_warning,
         };
 
-        if schema_requires_reindex || recover_interrupted {
+        // Another process that is syncing holds the lock a rebuild needs. Serve
+        // the graph as it is; the next open rebuilds it.
+        let mut rebuild_lock = recovery_lock;
+        if rebuild_outdated && rebuild_lock.is_none() {
+            rebuild_lock = try_acquire_sync_lock(project_root).ok();
+        }
+        if rebuild_outdated && !recover_interrupted && rebuild_lock.is_some() {
+            // The previous lock holder may have finished this rebuild.
+            rebuild_outdated = ts
+                .db
+                .get_metadata(crate::db::migrations::REBUILD_PENDING_METADATA)
+                .await?
+                .as_deref()
+                == Some("1");
+            // A manifest error stops the rebuild before it touches the graph.
+            // The old graph still answers, so do not fail every open for it.
+            if rebuild_outdated {
+                if let Err(e) = ts.validate_manifest() {
+                    eprintln!(
+                        "[tokensave] warning: this index was built by an older version and \
+                         cannot be rebuilt yet: {e}"
+                    );
+                    rebuild_outdated = false;
+                }
+            }
+        }
+        if let Some(lock) = rebuild_lock.filter(|_| rebuild_outdated || recover_interrupted) {
             eprintln!(
                 "[tokensave] schema changed or operation interrupted — performing full re-index…"
             );
-            let lock = match recovery_lock {
-                Some(lock) => lock,
-                None => try_acquire_sync_lock(project_root)?,
-            };
             ts.index_all_with_lock(
                 |current, total, file| {
                     eprintln!("[tokensave] re-indexing [{current}/{total}] {file}");
@@ -579,7 +622,11 @@ impl TokenSave {
             return (
                 default_branch_db,
                 Some(meta.default_branch.clone()),
-                Some("detached HEAD — using default branch index".to_string()),
+                Some(format!(
+                    "detached HEAD — serving from the index of default branch '{}', which may \
+                     not match the checked-out commit",
+                    meta.default_branch
+                )),
             );
         };
 

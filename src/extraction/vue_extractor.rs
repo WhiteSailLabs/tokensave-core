@@ -9,7 +9,7 @@ use tree_sitter::{Parser, Range};
 use crate::extraction::ts_provider;
 use crate::extraction::ts_state::find_child_by_kind;
 use crate::extraction::{LanguageExtractor, TypeScriptExtractor};
-use crate::types::{generate_node_id, Edge, EdgeKind, ExtractionResult, NodeKind};
+use crate::types::{generate_node_id, Edge, EdgeKind, ExtractionResult, Node, NodeKind};
 
 /// Extracts code graph nodes and edges from Vue single-file components.
 #[derive(Debug)]
@@ -51,23 +51,14 @@ impl LanguageExtractor for VueExtractor {
                 result
             }
         };
-        if let (Some(file), Some(name)) = (
-            result.nodes.first(),
-            Path::new(file_path)
-                .file_stem()
-                .and_then(|stem| stem.to_str()),
-        ) {
+        if let (Some(file), Some((name, id))) =
+            (result.nodes.first(), component_identity(file_path))
+        {
             let mut component = file.clone();
             component.kind = NodeKind::Class;
-            component.name = name.to_string();
+            name.clone_into(&mut component.name);
             component.qualified_name = format!("{file_path}::{name}");
-            // A script may declare a class with the same name on the first line.
-            component.id = generate_node_id(
-                file_path,
-                &component.kind,
-                &component.qualified_name,
-                component.start_line,
-            );
+            component.id = id;
             component.parent_id = Some(file.id.clone());
             result.edges.push(Edge {
                 source: file.id.clone(),
@@ -81,6 +72,31 @@ impl LanguageExtractor for VueExtractor {
         result.duration_ms = start.elapsed().as_millis() as u64;
         result
     }
+}
+
+/// Use the qualified name because a script may declare a class with the
+/// same name on the first line. The component spans the file from line zero.
+pub(super) fn component_identity(file_path: &str) -> Option<(&str, String)> {
+    let name = Path::new(file_path).file_stem()?.to_str()?;
+    let id = generate_node_id(
+        file_path,
+        &NodeKind::Class,
+        &format!("{file_path}::{name}"),
+        0,
+    );
+    Some((name, id))
+}
+
+/// Whether the node belongs to a synthetic Vue component created for its file.
+/// The parent ID works even when the resolver loads the member on its own.
+pub(crate) fn is_vue_option_member(node: &Node) -> bool {
+    let Some(parent_id) = node.parent_id.as_deref() else {
+        return false;
+    };
+    Path::new(&node.file_path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"))
+        && component_identity(&node.file_path).is_some_and(|(_, id)| parent_id == id)
 }
 
 fn inline_script<'a>(node: TsNode<'_>, source: &'a str) -> Option<(&'a str, Option<Range>)> {

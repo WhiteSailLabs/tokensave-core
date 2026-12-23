@@ -11,7 +11,7 @@ const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
-const JAVA_CALL_EVIDENCE_REVISION: &str = "5";
+const JAVA_CALL_EVIDENCE_REVISION: &str = "6";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -649,6 +649,9 @@ struct StreamedResolution {
     attempted_refs: Vec<AmbiguityRefKey>,
 }
 
+/// Set to `1` while the index holds a detached checkout that no branch names.
+pub(super) const UNNAMED_CHECKOUT_METADATA: &str = "unnamed_checkout";
+
 impl TokenSave {
     /// Builds `Doc` nodes and `Documents` edges for companion documentation.
     ///
@@ -1096,8 +1099,12 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.name_unnamed_index().await?;
         self.db
             .set_metadata(RESOLUTION_PENDING_METADATA, "0")
+            .await?;
+        self.db
+            .set_metadata(crate::db::migrations::REBUILD_PENDING_METADATA, "0")
             .await?;
         commit_span.finish();
         if let Some(elapsed_us) = run_span.end(true) {
@@ -2530,6 +2537,7 @@ impl TokenSave {
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.name_unnamed_index().await?;
         if mark_resolution_pending {
             self.db
                 .set_metadata(RESOLUTION_PENDING_METADATA, "0")
@@ -2599,6 +2607,35 @@ impl TokenSave {
     /// Compatibility entry point for the former build-output exclusion warning.
     pub fn warn_tracked_ambiguous_excludes(&self) -> Option<String> {
         None
+    }
+
+    /// Whether the index began on a detached HEAD and no branch names it yet.
+    pub(super) async fn is_unnamed_index(&self) -> bool {
+        let unnamed = self.db.get_metadata(UNNAMED_CHECKOUT_METADATA).await;
+        matches!(unnamed, Ok(Some(value)) if value == "1")
+    }
+
+    /// Records the default branch for an index that began on a detached HEAD,
+    /// once a complete pass has indexed that branch. Tracking other branches
+    /// needs a named default to copy from.
+    ///
+    /// Reads the current checkout, not the one this handle was opened on: an
+    /// unnamed index follows the checkout, also through a handle kept open.
+    async fn name_unnamed_index(&self) -> Result<()> {
+        if !self.is_unnamed_index().await {
+            return Ok(());
+        }
+        let Some(active) = crate::branch::current_branch(&self.project_root) else {
+            return Ok(());
+        };
+        if crate::branch::detect_default_branch(&self.project_root).as_ref() != Some(&active) {
+            return Ok(());
+        }
+        let dir = get_tokensave_dir(&self.project_root);
+        if branch_meta::load_branch_meta(&dir).is_none() {
+            branch_meta::save_branch_meta(&dir, &branch_meta::BranchMeta::new(&active))?;
+        }
+        self.db.set_metadata(UNNAMED_CHECKOUT_METADATA, "0").await
     }
 
     /// Advances `last_synced_at` on the branch this handle serves.
@@ -2789,6 +2826,7 @@ impl TokenSave {
             && std::fs::metadata(path)
                 .is_ok_and(|metadata| metadata.len() <= self.config.max_file_size)
             && std::process::Command::new("git")
+                .stdin(std::process::Stdio::null())
                 .arg("-C")
                 .arg(&self.project_root)
                 .args(["--literal-pathspecs", "ls-files", "-z", "--", rel])
@@ -3125,6 +3163,7 @@ impl TokenSave {
 /// (sparse checkout, a staged deletion), so callers that care check.
 pub(crate) fn list_git_tracked_files(project_root: &Path) -> Option<Vec<String>> {
     let output = std::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .arg("-C")
         .arg(project_root)
         // -z: NUL-separated output, no C-quoting of non-ASCII paths.
@@ -4337,7 +4376,10 @@ impl TokenSave {
         let resolved_path = abs_path.to_string_lossy().to_string();
         let display_path = rel_path.clone().unwrap_or_else(|| resolved_path.clone());
 
-        let check_output = Command::new("ast-grep").args(["--version"]).output();
+        let check_output = Command::new("ast-grep")
+            .args(["--version"])
+            .stdin(std::process::Stdio::null())
+            .output();
 
         if check_output.is_err() {
             if can_use_literal_rewrite_fallback(pattern) {
@@ -4377,6 +4419,7 @@ impl TokenSave {
         }
 
         let output = Command::new("ast-grep")
+            .stdin(std::process::Stdio::null())
             .args([
                 "run",
                 "-p",

@@ -156,6 +156,7 @@ pub use scala_extractor::ScalaExtractor;
 pub use svelte_extractor::SvelteExtractor;
 pub use swift_extractor::SwiftExtractor;
 pub use typescript_extractor::TypeScriptExtractor;
+pub(crate) use vue_extractor::is_vue_option_member;
 pub use vue_extractor::VueExtractor;
 
 // Medium

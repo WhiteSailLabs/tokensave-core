@@ -136,6 +136,34 @@ where
     }
 }
 
+/// `path` made absolute with its symlinks followed, so that a connection opened
+/// later reaches the same file after the process changes its working directory
+/// or a link is pointed elsewhere. `SQLite`'s own names
+/// (`:memory:`, `file:` URIs and the empty name) are kept.
+fn pinned_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let sqlite_name = path
+        .to_str()
+        .is_some_and(|name| name.is_empty() || name == ":memory:" || name.starts_with("file:"));
+    if sqlite_name {
+        return Ok(path.to_path_buf());
+    }
+    let path = std::path::absolute(path)?;
+    // Windows returns `\\?\` paths, which not every consumer accepts.
+    if cfg!(windows) {
+        return Ok(path);
+    }
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
+    // A database about to be created: only its directory exists.
+    Ok(match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .map_or_else(|_| path.clone(), |parent| parent.join(name)),
+        _ => path,
+    })
+}
+
 impl Database {
     /// Creates a new database at `db_path`, creating parent directories if needed.
     ///
@@ -164,17 +192,15 @@ impl Database {
         .await?;
         // Reinitialization is an open/migrate, never a schema-version reset.
         if db_path.exists() && std::fs::metadata(db_path)?.len() > 0 {
-            let (database, previous_version) = Self::try_open(db_path).await?;
-            return Ok((database, previous_version.is_some()));
+            return Self::try_open(db_path).await;
         }
-        let db =
-            Builder::new_local(db_path)
-                .build()
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to open database: {e}"),
-                    operation: "initialize".to_string(),
-                })?;
+        let db = Builder::new_local(pinned_path(db_path)?)
+            .build()
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to open database: {e}"),
+                operation: "initialize".to_string(),
+            })?;
 
         let conn = db.connect().map_err(|e| TokenSaveError::Database {
             message: format!("failed to connect to database: {e}"),
@@ -217,15 +243,10 @@ impl Database {
     /// Returns `(Self, migrated)` where `migrated` is `true` if schema
     /// migrations were applied during open.
     pub async fn open(db_path: &Path) -> Result<(Self, bool)> {
-        let (database, previous_version) = Self::open_with_migration_version(db_path).await?;
-        Ok((database, previous_version.is_some()))
-    }
-
-    pub(crate) async fn open_with_migration_version(db_path: &Path) -> Result<(Self, Option<u32>)> {
         connect_with_retry("open", || Self::try_open(db_path)).await
     }
 
-    async fn try_open(db_path: &Path) -> Result<(Self, Option<u32>)> {
+    async fn try_open(db_path: &Path) -> Result<(Self, bool)> {
         let busy = busy_timeout();
         super::compatibility::preflight_with_busy_timeout(
             db_path,
@@ -233,14 +254,13 @@ impl Database {
             busy,
         )
         .await?;
-        let db =
-            Builder::new_local(db_path)
-                .build()
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to open database: {e}"),
-                    operation: "open".to_string(),
-                })?;
+        let db = Builder::new_local(pinned_path(db_path)?)
+            .build()
+            .await
+            .map_err(|e| TokenSaveError::Database {
+                message: format!("failed to open database: {e}"),
+                operation: "open".to_string(),
+            })?;
 
         let conn = db.connect().map_err(|e| TokenSaveError::Database {
             message: format!("failed to connect to database: {e}"),
@@ -255,7 +275,7 @@ impl Database {
         super::compatibility::check(&conn, migrations::latest_version()).await?;
         let file_size = std::fs::metadata(db_path).map_or(0, |m| m.len());
         Self::apply_pragmas(&conn, file_size).await?;
-        let migrated = migrations::migrate_from(&conn).await;
+        let migrated = migrations::migrate(&conn).await;
         event(
             if migrated.is_ok() {
                 Level::Debug
@@ -264,7 +284,7 @@ impl Database {
             },
             "database",
             "migrate",
-            || serde_json::json!({ "success": migrated.is_ok(), "applied": migrated.as_ref().ok().map(Option::is_some) }),
+            || serde_json::json!({ "success": migrated.is_ok(), "applied": migrated.as_ref().ok() }),
         );
         let migrated = migrated?;
         purge_legacy_read_cache(&conn).await;
@@ -375,11 +395,20 @@ impl Database {
 
     /// Opens a connection for an isolated write transaction. Readers using
     /// `conn()` keep seeing the committed graph while this connection writes.
+    /// `PRAGMA query_only` set on `conn()` applies to it as well.
     pub(super) async fn isolated_writer(&self) -> Result<Connection> {
         let conn = self.database.connect()?;
         conn.busy_timeout(busy_timeout())?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
             .await?;
+        let mut rows = self.conn.query("PRAGMA query_only", ()).await?;
+        let query_only = match rows.next().await? {
+            Some(row) => row.get::<i64>(0)? != 0,
+            None => false,
+        };
+        if query_only {
+            conn.execute_batch("PRAGMA query_only = ON;").await?;
+        }
         Ok(conn)
     }
 
@@ -602,7 +631,8 @@ impl Database {
     /// collapses any duplicate edge tuples — keeping the lowest `rowid` per
     /// `(source, target, kind, COALESCE(line, -1))` — so the subsequent
     /// `CREATE UNIQUE INDEX idx_edges_unique` cannot fail on residual
-    /// duplicates and leave the graph permanently un-indexed (#318).
+    /// duplicates and leave the graph permanently un-indexed (#318). A direct
+    /// edge and a resolved copy merge as they do in `EDGE_UPSERT_CLAUSE`.
     pub async fn end_bulk_load(&self) -> Result<()> {
         crate::profile::measure_write(DbOp::EndBulkLoad, 0, self.end_bulk_load_unprofiled()).await
     }
@@ -610,11 +640,30 @@ impl Database {
     /// Unprofiled body of [`Self::end_bulk_load`].
     async fn end_bulk_load_unprofiled(&self) -> Result<()> {
         self.conn.execute_batch(
-            "DELETE FROM edges
-             WHERE rowid NOT IN (
-                 SELECT MIN(rowid) FROM edges
+            "DROP TABLE IF EXISTS temp.duplicate_edges;
+             CREATE TEMP TABLE duplicate_edges AS
+                 SELECT source, target, kind, COALESCE(line, -1) AS site_line,
+                        MIN(rowid) AS kept, MIN(resolved_by) AS resolved_by,
+                        MAX(also_direct) = 1
+                            OR (COUNT(resolved_by) > 0 AND COUNT(resolved_by) < COUNT(*))
+                            AS also_direct
+                 FROM edges
                  GROUP BY source, target, kind, COALESCE(line, -1)
+                 HAVING COUNT(*) > 1;
+             CREATE INDEX temp.idx_duplicate_edges
+                 ON duplicate_edges(source, target, kind, site_line);
+             UPDATE edges
+             SET resolved_by = COALESCE(edges.resolved_by, d.resolved_by), also_direct = 1
+             FROM temp.duplicate_edges AS d
+             WHERE edges.rowid = d.kept AND d.also_direct;
+             DELETE FROM edges WHERE rowid IN (
+                 SELECT e.rowid FROM edges AS e
+                 CROSS JOIN temp.duplicate_edges AS d
+                     ON d.source = e.source AND d.target = e.target
+                    AND d.kind = e.kind AND d.site_line = COALESCE(e.line, -1)
+                 WHERE e.rowid != d.kept
              );
+             DROP TABLE temp.duplicate_edges;
              CREATE INDEX IF NOT EXISTS idx_nodes_kind ON nodes(kind);
              CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
              CREATE INDEX IF NOT EXISTS idx_nodes_qualified_name ON nodes(qualified_name);
@@ -706,6 +755,32 @@ async fn purge_legacy_read_cache(conn: &Connection) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_paths_are_pinned_to_the_opening_directory() {
+        let pinned = pinned_path(Path::new("graph.db")).unwrap();
+        let here = std::env::current_dir().unwrap();
+        #[cfg(not(windows))]
+        let here = here.canonicalize().unwrap();
+        assert_eq!(pinned, here.join("graph.db"));
+        for name in [":memory:", "", "file:graph.db?mode=ro"] {
+            assert_eq!(pinned_path(Path::new(name)).unwrap(), Path::new(name));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_paths_follow_symlinks_when_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(root.join("a"), root.join("current")).unwrap();
+        let through_link = root.join("current/graph.db");
+        // Before and after the file exists.
+        assert_eq!(pinned_path(&through_link).unwrap(), root.join("a/graph.db"));
+        std::fs::write(root.join("a/graph.db"), "").unwrap();
+        assert_eq!(pinned_path(&through_link).unwrap(), root.join("a/graph.db"));
+    }
 
     /// Rows a pre-#650 release left in `read_cache` are deleted by the next
     /// writable open, and a read-only open leaves the database unchanged.

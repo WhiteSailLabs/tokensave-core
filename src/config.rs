@@ -705,6 +705,7 @@ pub fn is_in_gitignore(project_path: &Path) -> bool {
 fn is_ignored_by_git(project_path: &Path, git_config_global: Option<&Path>) -> Option<bool> {
     let mut command = Command::new("git");
     command
+        .stdin(Stdio::null())
         .arg("-C")
         .arg(project_path)
         .arg("check-ignore")
@@ -842,6 +843,7 @@ pub fn is_inside_git_repo(project_path: &Path) -> bool {
 /// `git rev-parse --git-path`. Returns `None` outside a Git repository.
 fn git_info_exclude_path(project_path: &Path) -> Option<PathBuf> {
     let output = Command::new("git")
+        .stdin(Stdio::null())
         .arg("-C")
         .arg(project_path)
         .arg("rev-parse")

@@ -50,6 +50,8 @@ struct ExtractionState {
     body_class_scope: Option<String>,
     body_class_methods: Option<BodyClassMethods>,
     has_local_classes: bool,
+    /// Skip lambdas and method references, which the member's own node records.
+    eager_calls_only: bool,
     local_receiver_methods: HashMap<usize, BodyClassMethods>,
     initializer_ids: HashSet<String>,
 }
@@ -74,6 +76,7 @@ impl ExtractionState {
             body_class_scope: None,
             body_class_methods: None,
             has_local_classes: false,
+            eager_calls_only: false,
             local_receiver_methods: HashMap::new(),
             initializer_ids: HashSet::new(),
         }
@@ -207,12 +210,19 @@ impl JavaExtractor {
             "constructor_declaration" => Self::visit_constructor(state, node),
             "field_declaration" => Self::visit_field(state, node),
             "static_initializer" => Self::visit_initializer(state, node, "<static_init>"),
-            // A block without a lambda or method reference keeps the generic walk,
-            // so classes declared in it stay under the enclosing type, not an `InitBlock`.
+            // A constant of a local interface has no node, so its anonymous
+            // classes belong to the interface.
+            "constant_declaration" if state.body_class_scope.is_some() => {
+                if let Some((name, id)) = state.node_stack.pop() {
+                    Self::visit_body_classes(state, node, &name, &id);
+                    state.node_stack.push((name, id));
+                }
+            }
+            // Keep plain instance blocks out of the graph. A nested class
+            // needs an owner even when the block has no deferred calls.
             "block"
                 if node.parent().is_some_and(Self::is_type_body)
-                    && !Self::is_anonymous_member(node)
-                    && Self::contains_deferred_reference(node) =>
+                    && Self::needs_initializer_owner(node, !Self::is_anonymous_member(node)) =>
             {
                 Self::visit_initializer(state, node, "<init>");
             }
@@ -445,7 +455,7 @@ impl JavaExtractor {
         state.body_class_methods = outer_methods;
     }
 
-    /// Visits the local and anonymous classes in a method or constructor body,
+    /// Visits local and anonymous classes in a member body or initializer,
     /// scoped under that member. `extract_call_sites` skips their bodies.
     fn visit_body_classes(
         state: &mut ExtractionState,
@@ -467,6 +477,19 @@ impl JavaExtractor {
                         });
                     });
                 }
+                "enum_declaration" | "interface_declaration" => {
+                    Self::with_owner(state, owner_name, owner_id, |state| {
+                        Self::with_body_class_identity(state, child, "<local>", |state| {
+                            Self::visit_node(state, child);
+                        });
+                    });
+                }
+                // Records have no node of their own. The generic walk indexes
+                // their members, and an instance block that also declares a
+                // class must not lose them.
+                "record_declaration" if owner_name.starts_with("<init>") => {
+                    Self::visit_children(state, child);
+                }
                 "class_body" if node.kind() == "object_creation_expression" => {
                     Self::with_owner(state, owner_name, owner_id, |state| {
                         Self::visit_anonymous_class(state, node, child);
@@ -481,7 +504,7 @@ impl JavaExtractor {
         }
     }
 
-    /// Runs `visit` with a method or constructor as the enclosing scope of
+    /// Runs `visit` with the declaring member as the enclosing scope of
     /// the classes it declares.
     fn with_owner(
         state: &mut ExtractionState,
@@ -784,6 +807,10 @@ impl JavaExtractor {
 
         // A constant with a body (`A { void m() {} }`) is an anonymous
         // subclass of the enum; its members belong to the constant.
+        let arguments = node.child_by_field_name("arguments");
+        if let Some(arguments) = arguments {
+            Self::visit_body_classes(state, arguments, &name, &id);
+        }
         if let Some(body) = node.child_by_field_name("body") {
             Self::with_body_class_identity(state, node, "<constant>", |state| {
                 Self::visit_class_body(state, name, id, Some(body));
@@ -1094,8 +1121,8 @@ impl JavaExtractor {
                     }
                     if !Self::is_anonymous_member(node) {
                         Self::extract_call_sites(state, child, &id, None);
-                        Self::visit_lambda_classes(state, child, &field_name, &id);
                     }
+                    Self::visit_body_classes(state, child, &field_name, &id);
                 }
                 if !cursor.goto_next_sibling() {
                     break;
@@ -1164,12 +1191,12 @@ impl JavaExtractor {
                 resolved_by: None,
             });
         }
-        Self::extract_call_sites(state, node, &id, None);
-        if node.kind() == "block" {
-            Self::visit_body_classes(state, node, &name, &id);
-        } else {
-            Self::visit_lambda_classes(state, node, &name, &id);
+        // The anonymous class already owns direct calls in its instance
+        // blocks. Only discover nested declarations in that case.
+        if !Self::is_anonymous_member(node) || node.kind() == "static_initializer" {
+            Self::extract_call_sites(state, node, &id, None);
         }
+        Self::visit_body_classes(state, node, &name, &id);
     }
 
     fn is_anonymous_member(node: TsNode<'_>) -> bool {
@@ -1178,36 +1205,22 @@ impl JavaExtractor {
             .is_some_and(|owner| owner.kind() == "object_creation_expression")
     }
 
-    fn contains_deferred_reference(node: TsNode<'_>) -> bool {
-        if matches!(node.kind(), "lambda_expression" | "method_reference") {
-            return true;
+    fn needs_initializer_owner(node: TsNode<'_>, include_deferred: bool) -> bool {
+        match node.kind() {
+            "class_declaration" => return true,
+            "class_body" => {
+                return node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "object_creation_expression")
+            }
+            "lambda_expression" | "method_reference" if include_deferred => return true,
+            _ => {}
         }
         let mut cursor = node.walk();
-        let found = node.named_children(&mut cursor).any(|child| {
-            !matches!(child.kind(), "class_declaration" | "class_body")
-                && Self::contains_deferred_reference(child)
-        });
+        let found = node
+            .named_children(&mut cursor)
+            .any(|child| Self::needs_initializer_owner(child, include_deferred));
         found
-    }
-
-    // Existing initializer coverage stays narrow. Discover body classes only
-    // below a lambda here; its nested methods then start independent walks.
-    fn visit_lambda_classes(
-        state: &mut ExtractionState,
-        node: TsNode<'_>,
-        owner_name: &str,
-        owner_id: &str,
-    ) {
-        match node.kind() {
-            "lambda_expression" => Self::visit_body_classes(state, node, owner_name, owner_id),
-            "class_declaration" | "class_body" => {}
-            _ => {
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    Self::visit_lambda_classes(state, child, owner_name, owner_id);
-                }
-            }
-        }
     }
 
     // ----------------------------
@@ -2152,8 +2165,7 @@ impl JavaExtractor {
         let mut name = Self::extract_method_invocation_name(state, invocation);
         let object = invocation.child_by_field_name("object");
         let local = object.and_then(|object| Self::local_receiver_class(state, object));
-        let mut encode =
-            !(state.body_class_scope.is_some() && object.is_some_and(|o| o.kind() == "this"));
+        let mut encode = true;
         let target = if let Some((declaration, exact)) = local {
             let target = exact
                 .then(|| Self::local_receiver_target(state, declaration, invocation))
@@ -2174,7 +2186,20 @@ impl JavaExtractor {
             }
             target
         } else {
-            Self::body_class_this_target(state, invocation)
+            let target = Self::body_class_this_target(state, invocation);
+            // A direct edge needs no evidence; overloads are left to the resolver.
+            encode = target.is_none()
+                || state.body_class_scope.is_none()
+                || object.is_none_or(|o| o.kind() != "this");
+            // `this` there is the constant, but the resolver would search the enum.
+            if target.is_none()
+                && state.body_class_scope.is_some()
+                && object.is_some_and(|o| o.kind() == "this")
+                && Self::is_in_enum_constant_body(invocation)
+            {
+                encode = false;
+            }
+            target
         };
         if let Some(target) = target {
             state.edges.push(Edge {
@@ -2503,6 +2528,11 @@ impl JavaExtractor {
                 | "constructor_declaration"
                 | "class_declaration"
                 | "class_body" => continue,
+                "enum_declaration" | "interface_declaration" => {
+                    Self::extract_unowned_calls(state, child, caller, kind);
+                    continue;
+                }
+                "lambda_expression" | "method_reference" if state.eager_calls_only => continue,
                 "lambda_expression" => {
                     Self::extract_call_sites(state, child, caller, Some(EdgeKind::DeferredCalls));
                     continue;
@@ -2530,6 +2560,64 @@ impl JavaExtractor {
             }
             Self::extract_call_sites(state, child, caller, kind);
         }
+    }
+
+    /// Extracts the calls in a local enum or interface that its own visit does
+    /// not: enum constant arguments and interface constants have no caller
+    /// node, and field and initializer nodes record only deferred calls, so
+    /// the enclosing member keeps the others.
+    fn extract_unowned_calls(
+        state: &mut ExtractionState,
+        declaration: TsNode<'_>,
+        caller: &str,
+        kind: Option<EdgeKind>,
+    ) {
+        if let Some(body) = declaration.child_by_field_name("body") {
+            Self::extract_unowned_member_calls(state, body, caller, kind);
+        }
+    }
+
+    fn extract_unowned_member_calls(
+        state: &mut ExtractionState,
+        body: TsNode<'_>,
+        caller: &str,
+        kind: Option<EdgeKind>,
+    ) {
+        let mut cursor = body.walk();
+        for member in body.named_children(&mut cursor) {
+            match member.kind() {
+                "enum_body_declarations" => {
+                    Self::extract_unowned_member_calls(state, member, caller, kind);
+                }
+                "enum_constant" => {
+                    if let Some(arguments) = member.child_by_field_name("arguments") {
+                        Self::extract_call_sites(state, arguments, caller, kind);
+                    }
+                }
+                "constant_declaration" => Self::extract_call_sites(state, member, caller, kind),
+                "field_declaration" | "static_initializer" | "block" => {
+                    let outer = std::mem::replace(&mut state.eager_calls_only, true);
+                    Self::extract_call_sites(state, member, caller, kind);
+                    state.eager_calls_only = outer;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `node` lies directly in the body of an enum constant, which has
+    /// no type node of its own.
+    fn is_in_enum_constant_body(node: TsNode<'_>) -> bool {
+        let mut current = node.parent();
+        while let Some(ancestor) = current {
+            if Self::is_type_body(ancestor) {
+                return ancestor
+                    .parent()
+                    .is_some_and(|owner| owner.kind() == "enum_constant");
+            }
+            current = ancestor.parent();
+        }
+        false
     }
 
     fn extract_method_reference(state: &mut ExtractionState, node: TsNode<'_>, caller: &str) {

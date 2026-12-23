@@ -545,11 +545,15 @@ pub enum ResolvedBy {
     RailsRoute = 15,
     /// A conventional WinForms designer subscription matched its owned handler.
     WinFormsEvent = 16,
+    /// A C# call or member use through a receiver of known type.
+    CsharpTypedReceiver = 17,
+    /// A Swift call through a receiver of known type.
+    SwiftTypedReceiver = 18,
 }
 
 impl ResolvedBy {
     /// Every variant, in code order.
-    pub const ALL: [ResolvedBy; 16] = [
+    pub const ALL: [ResolvedBy; 18] = [
         ResolvedBy::ExactMatch,
         ResolvedBy::ExactMatchScored,
         ResolvedBy::QualifiedMatch,
@@ -566,6 +570,8 @@ impl ResolvedBy {
         ResolvedBy::RelativeImport,
         ResolvedBy::RailsRoute,
         ResolvedBy::WinFormsEvent,
+        ResolvedBy::CsharpTypedReceiver,
+        ResolvedBy::SwiftTypedReceiver,
     ];
 
     /// The resolver's name for this path, as `ResolvedRef::resolved_by` holds it.
@@ -588,6 +594,8 @@ impl ResolvedBy {
             ResolvedBy::RelativeImport => "relative-import",
             ResolvedBy::RailsRoute => "rails-route",
             ResolvedBy::WinFormsEvent => "winforms-event",
+            ResolvedBy::CsharpTypedReceiver => "csharp-typed-receiver",
+            ResolvedBy::SwiftTypedReceiver => "swift-typed-receiver",
         }
     }
 
@@ -617,7 +625,10 @@ impl ResolvedBy {
     /// False for the fallbacks where a same-named symbol elsewhere could be
     /// the real target: the tail of a dotted receiver call (`recv.method`,
     /// receiver type unknown), a winner picked by scoring among several
-    /// candidates, a blocklisted common name, and a build-variant copy.
+    /// candidates, a blocklisted common name, and a build-variant copy. Also
+    /// false for a typed C# or Swift receiver: extraction keeps only the last
+    /// segment of the type, so `System.Threading.Timer` can bind to a project
+    /// type named `Timer`.
     #[must_use]
     pub fn is_exact(self) -> bool {
         matches!(
