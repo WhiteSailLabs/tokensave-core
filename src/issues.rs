@@ -449,7 +449,7 @@ mod tests {
                 Err(TokenSaveError::Config { .. })
             ));
             assert_eq!(archive.checkpoint(other).await?, checkpoint);
-            assert!(archive.recent(other, 10).await?.is_empty());
+            assert_eq!(archive.recent(other, 10).await?, Vec::<Issue>::new());
             let separate = complete("separate", vec![issue("42", 30)], vec![]);
             assert!(matches!(
                 archive.apply(other, &checkpoint, &separate).await?,
