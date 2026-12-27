@@ -625,3 +625,54 @@ async fn a_fully_written_path_stays_external_without_the_standard_library() {
         assert_eq!(found, edges(&[]), "{call}");
     }
 }
+
+#[tokio::test]
+async fn proc_macro_and_test_need_no_declaration_in_a_file_that_names_them() {
+    let sysroot = "[dependencies]\nstd = { path = \"../std\" }\ntest = { path = \"../test\" }\n\
+        proc_macro = { path = \"../proc_macro\" }\n";
+    let bencher = "pub struct Bencher;\nimpl Bencher { pub fn measure(&self) {} }\n";
+    let span = "pub struct Span;\nimpl Span { pub fn call_site() {} }\n";
+    let bench = "pub fn bench(b: &mut Bencher) { b.measure(); }\n";
+    let measured = "tool/src/lib.rs::bench -> library/test/src/lib.rs::Bencher::measure";
+    let called = "tool/src/lib.rs::go -> library/proc_macro/src/lib.rs::Span::call_site";
+    for (sysroot, source, expected) in [
+        (
+            Some(sysroot),
+            format!("use test::Bencher;\n{bench}"),
+            edges(&[measured]),
+        ),
+        (
+            Some(sysroot),
+            format!("use other::Bencher;\n{bench}"),
+            edges(&[]),
+        ),
+        (
+            Some(sysroot),
+            "pub fn go() { proc_macro::Span::call_site(); }\n".into(),
+            edges(&[called]),
+        ),
+        (None, format!("use test::Bencher;\n{bench}"), edges(&[])),
+    ] {
+        let sysroot = sysroot.map(|sections| manifest("sysroot", sections));
+        let std = manifest("std", "");
+        let test = manifest("test", "");
+        let proc_macro = manifest("proc_macro", "");
+        let tool = manifest("tool", "");
+        let mut files: Vec<(&str, &str)> = vec![
+            ("library/std/Cargo.toml", &std),
+            ("library/std/src/lib.rs", "pub fn nothing() {}\n"),
+            ("library/test/Cargo.toml", &test),
+            ("library/test/src/lib.rs", bencher),
+            ("library/proc_macro/Cargo.toml", &proc_macro),
+            ("library/proc_macro/src/lib.rs", span),
+            ("tool/Cargo.toml", &tool),
+            ("tool/src/lib.rs", &source),
+        ];
+        if let Some(sysroot) = &sysroot {
+            files.push(("library/sysroot/Cargo.toml", sysroot));
+            files.push(("library/sysroot/src/lib.rs", "// empty\n"));
+        }
+        let (_dir, ts) = indexed(&files).await;
+        assert_eq!(calls(&ts).await, expected, "{source}");
+    }
+}

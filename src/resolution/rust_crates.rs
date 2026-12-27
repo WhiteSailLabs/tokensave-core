@@ -35,6 +35,13 @@ const STANDARD_LIBRARY: &str = "std";
 /// Dependencies of [`STANDARD_LIBRARY`] that every crate can use as well.
 const STANDARD_LIBRARY_PARTS: [&str; 2] = ["core", "alloc"];
 
+/// The package that depends on everything that ships with the compiler.
+const SYSROOT: &str = "sysroot";
+
+/// Dependencies of [`SYSROOT`] that a file can use without a dependency once it
+/// names them, usually in a `use` declaration.
+const NAMED_PARTS: [&str; 2] = ["proc_macro", "test"];
+
 /// Top-level parts of a package that its library and other packages cannot use,
 /// unless the manifest places the library or a program outside of `src`.
 const PRIVATE_TARGETS: [&str; 4] = ["tests", "benches", "examples", "build.rs"];
@@ -46,6 +53,10 @@ const PRIVATE_TARGETS: [&str; 4] = ["tests", "benches", "examples", "build.rs"];
 /// on. Without such a `std`, `core` and `alloc` are names like any other. The
 /// remaining dependencies of `std` stay hidden, and the packages that make up
 /// the standard library cannot use the parts that are built on them.
+///
+/// `proc_macro` and `test` need no dependency either, but their names are too
+/// common to go by. They count if the package `sysroot` next to that `std`
+/// depends on them and on `std`, and only for files that name them.
 ///
 /// Dependencies are followed only through packages of the project. A package
 /// reached through a crate outside the project counts as unreachable. A file
@@ -60,6 +71,8 @@ pub(crate) struct RustCrates {
     reachable: Vec<Option<HashSet<usize>>>,
     /// The packages that every crate can use without a dependency.
     standard_library: Vec<LibraryPart>,
+    /// The packages that a file can use without a dependency if it names them.
+    named_parts: Vec<LibraryPart>,
     fingerprint: String,
 }
 
@@ -69,7 +82,7 @@ struct FilePackage {
     is_private_target: bool,
 }
 
-/// A package of the standard library: `std`, `core` or `alloc`.
+/// A package that crates can use without a dependency.
 #[derive(Debug)]
 struct LibraryPart {
     package: usize,
@@ -127,10 +140,12 @@ impl RustCrates {
         }
         let by_name = packages_by_name(&packages);
         let standard_library = standard_library(&packages, &by_name);
+        let named_parts = named_parts(&packages, &by_name);
         Self {
             files,
             reachable: reachable_packages(&packages, &by_name, &standard_library),
             standard_library,
+            named_parts,
             fingerprint: fingerprint(&packages),
         }
     }
@@ -181,6 +196,21 @@ impl RustCrates {
             in_package: to[part.dir.len()..].trim_start_matches('/'),
             is_in_root: part.name == root,
         })
+    }
+
+    /// The name of the crate that `to` belongs to if code in `from` can use it
+    /// without a dependency, but only by naming it: `proc_macro` or `test`.
+    pub(crate) fn part_to_name(&self, from: &str, to: &str) -> Option<&str> {
+        let to = self.files.get(to).filter(|to| !to.is_private_target)?;
+        let part = self
+            .named_parts
+            .iter()
+            .find(|part| part.package == to.package)?;
+        let is_built_on = self
+            .files
+            .get(from)
+            .is_some_and(|from| part.built_on.contains(&from.package));
+        (!is_built_on).then_some(part.name.as_str())
     }
 
     fn library_part(&self, package: usize) -> Option<&LibraryPart> {
@@ -409,7 +439,30 @@ fn standard_library(packages: &[Package], by_name: &PackagesByName<'_>) -> Vec<L
             found.extend(dependencies_beside(packages, by_name, index, name));
         }
     }
-    found
+    library_parts(packages, by_name, found)
+}
+
+/// The packages that a file can use without a dependency if it names them.
+fn named_parts(packages: &[Package], by_name: &PackagesByName<'_>) -> Vec<LibraryPart> {
+    let mut found = BTreeSet::new();
+    for &index in by_name.get(SYSROOT).into_iter().flatten() {
+        let mut std = dependencies_beside(packages, by_name, index, STANDARD_LIBRARY);
+        if std.next().is_none() {
+            continue;
+        }
+        for name in NAMED_PARTS {
+            found.extend(dependencies_beside(packages, by_name, index, name));
+        }
+    }
+    library_parts(packages, by_name, found)
+}
+
+fn library_parts(
+    packages: &[Package],
+    by_name: &PackagesByName<'_>,
+    indices: BTreeSet<usize>,
+) -> Vec<LibraryPart> {
+    indices
         .into_iter()
         .map(|index| LibraryPart {
             package: index,
@@ -431,7 +484,7 @@ fn dependencies_beside<'p>(
     let package = &packages[index];
     let named = package.normal.contains(name).then(|| by_name.get(name));
     let named = named.flatten().into_iter().flatten().copied();
-    named.filter(|&found| parent_dir(&packages[found].dir) == parent_dir(&package.dir))
+    named.filter(move |&found| parent_dir(&packages[found].dir) == parent_dir(&package.dir))
 }
 
 fn fingerprint(packages: &[Package]) -> String {
@@ -605,5 +658,58 @@ mod tests {
             ("unrelated", ""),
         ];
         assert_eq!(usable(&packages, "tool"), ["library/std"]);
+    }
+
+    /// The name that a file of `from` needs to use the package at `to`.
+    fn part_to_name(packages: &[(&str, &str)], from: &str, to: &str) -> Option<String> {
+        let crates = crates(packages);
+        crates
+            .part_to_name(&lib(from), &lib(to))
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn proc_macro_and_test_can_be_used_by_name_with_a_sysroot() {
+        let std = "std = { path = \"../std\" }\n";
+        let sysroot = format!(
+            "[dependencies]\n{std}test = {{ path = \"../test\" }}\n\
+             proc_macro = {{ path = \"../proc_macro\" }}\nextra = \"1\"\n"
+        );
+        let on_std = format!("[dependencies]\n{std}");
+        let mut packages = LIBRARY.to_vec();
+        packages.extend([
+            ("library/sysroot", sysroot.as_str()),
+            ("library/test", on_std.as_str()),
+            ("library/proc_macro", on_std.as_str()),
+            ("library/extra", ""),
+            ("engine/test", ""),
+            ("tool", ""),
+        ]);
+        for (to, expected) in [
+            ("library/test", Some("test")),
+            ("library/proc_macro", Some("proc_macro")),
+            ("library/extra", None),
+            ("library/unwind", None),
+            ("engine/test", None),
+        ] {
+            let found = part_to_name(&packages, "tool", to);
+            assert_eq!(found.as_deref(), expected, "{to}");
+        }
+        assert_eq!(part_to_name(&packages, "library/std", "library/test"), None);
+        // Without its name in the file it stays out of reach.
+        assert!(!usable(&packages, "tool").contains(&"library/test"));
+
+        packages.retain(|(package, _)| *package != "library/sysroot");
+        assert_eq!(part_to_name(&packages, "tool", "library/test"), None);
+    }
+
+    #[test]
+    fn a_sysroot_without_std_makes_nothing_usable() {
+        let packages = [
+            ("tool", ""),
+            ("sysroot", "[dependencies]\ntest = { path = \"../test\" }\n"),
+            ("test", ""),
+        ];
+        assert_eq!(part_to_name(&packages, "tool", "test"), None);
     }
 }

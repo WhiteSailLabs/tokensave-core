@@ -76,10 +76,26 @@ impl<'a> ReferenceResolver<'a> {
     /// Whether Rust code at `uref` can name `node` at all: the languages link
     /// to each other and the caller's crate can use the crate of `node`. True
     /// for every reference in another language.
+    ///
+    /// `proc_macro` and `test` need no dependency, but the file or the path has
+    /// to name them.
     pub(super) fn is_nameable_from_rust(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         lang_from_path(&uref.file_path) != "rust"
             || (LANGUAGES_USABLE_FROM_RUST.contains(&lang_from_path(&node.file_path))
-                && self.rust_crates.can_reach(&uref.file_path, &node.file_path))
+                && (self.rust_crates.can_reach(&uref.file_path, &node.file_path)
+                    || self
+                        .rust_crates
+                        .part_to_name(&uref.file_path, &node.file_path)
+                        .is_some_and(|part| self.names_crate(uref, part))))
+    }
+
+    /// Whether `uref` starts with `name` or a `use` in its file has it.
+    fn names_crate(&self, uref: &UnresolvedRef, name: &str) -> bool {
+        self.rust_imports.mentions(&uref.file_path, name)
+            || uref
+                .reference_name
+                .split_once("::")
+                .is_some_and(|(root, _)| root == name)
     }
 
     /// Keeps the members of the type that a Rust call names.
