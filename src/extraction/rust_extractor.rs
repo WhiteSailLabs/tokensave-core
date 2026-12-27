@@ -1642,9 +1642,14 @@ impl RustExtractor {
                             // match it against impl method definitions.
                             if let Some(method_name) = callee_name.rsplit('.').next() {
                                 if method_name != callee_name {
+                                    let reference_name = if callee.kind() == "field_expression" {
+                                        rust_calls::encode_method(method_name)
+                                    } else {
+                                        method_name.to_string()
+                                    };
                                     state.unresolved_refs.push(UnresolvedRef {
                                         from_node_id: fn_node_id.to_string(),
-                                        reference_name: method_name.to_string(),
+                                        reference_name,
                                         reference_kind: EdgeKind::Calls,
                                         line: child.start_position().row as u32,
                                         column: child.start_position().column as u32,
@@ -1735,7 +1740,10 @@ impl RustExtractor {
             if cur.kind() == "identifier" {
                 // Check whether the next sibling is a token_tree (call arguments).
                 if i + 1 < children.len() && children[i + 1].kind() == "token_tree" {
-                    let callee_name = state.node_text(cur);
+                    let mut callee_name = state.node_text(cur);
+                    if i > 0 && children[i - 1].kind() == "." {
+                        callee_name = rust_calls::encode_method(&callee_name);
+                    }
                     state.unresolved_refs.push(UnresolvedRef {
                         from_node_id: fn_node_id.to_string(),
                         reference_name: callee_name,

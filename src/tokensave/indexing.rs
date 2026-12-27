@@ -32,7 +32,7 @@ const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
 const JS_EXTRACTION_REVISION: &str = "1";
 const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
 // Re-extract Rust and Rattle files to drop false associated type edges (#147)
-// and to tell macros and conditions from calls (#159).
+// and to tell macros, conditions and method calls from other calls (#159).
 const RUST_EXTRACTION_REVISION: &str = "3";
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {

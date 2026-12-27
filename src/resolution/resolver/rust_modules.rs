@@ -5,14 +5,18 @@
 //! without this step their calls bind to the test.
 
 use super::{lang_from_path, module_name, path_scope, HashMap, HashSet, MAX_SCOPE_OWNER_DEPTH};
-use super::{simple_ref_name, ResolvedBy, ResolvedRef};
+use super::{simple_ref_name, Reachability, ResolvedBy, ResolvedRef, EXACT_MATCH};
 use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYPE};
+use crate::extraction::rust_calls::{self, CallForm};
 use crate::resolution::rust_crates::NAMED_PARTS;
 
 /// Languages whose declarations Rust code can use: C and C++ through a foreign
 /// function interface, and Protocol Buffers through generated types. A file of
 /// an unknown language is not excluded.
 const LANGUAGES_USABLE_FROM_RUST: [&str; 5] = ["rust", "c", "cpp", "proto", "unknown"];
+
+/// The parameter that takes the receiver of a method call.
+const SELF_PARAMETER: &str = "self";
 
 /// Standard library types that need no import.
 const PRELUDE_TYPES: [&str; 5] = ["Vec", "String", "Box", "Option", "Result"];
@@ -64,6 +68,47 @@ pub(in crate::resolution) fn path_type(path: &str) -> Option<&str> {
     };
     let name = plain.rsplit("::").next()?;
     (name != SELF_TYPE && name.starts_with(char::is_uppercase)).then_some(name)
+}
+
+/// Whether `uref` is a Rust call on a receiver and `node` cannot take one: a
+/// function without a `self` parameter.
+///
+/// The extractor writes a call on a receiver of known type as `Type::name`. No
+/// path through a type names a free function either.
+///
+/// Methods in an `impl` that the grammar cannot read are indexed as functions,
+/// so the kind alone does not decide.
+pub(super) fn lacks_receiver(uref: &UnresolvedRef, node: &Node) -> bool {
+    let is_function = node.kind == NodeKind::Function;
+    if !(is_function || node.kind == NodeKind::Method) {
+        return false;
+    }
+    let is_ruled_out = has_receiver(uref) || (is_function && calls_through_type(uref));
+    if !is_ruled_out {
+        return false;
+    }
+    if lang_from_path(&node.file_path) != "rust" {
+        return is_function;
+    }
+    // The database returns an empty signature for a function without `self` and
+    // none for any other (`Database::get_all_nodes_for_resolution`).
+    node.signature
+        .as_deref()
+        .is_some_and(|signature| !signature.contains(SELF_PARAMETER))
+}
+
+fn calls_through_type(uref: &UnresolvedRef) -> bool {
+    uref.reference_kind == EdgeKind::Calls
+        && lang_from_path(&uref.file_path) == "rust"
+        && path_type(&uref.reference_name).is_some()
+}
+
+fn has_receiver(uref: &UnresolvedRef) -> bool {
+    let name = uref.reference_name.as_str();
+    uref.reference_kind == EdgeKind::Calls
+        && lang_from_path(&uref.file_path) == "rust"
+        && (matches!(rust_calls::decode(name), Some(CallForm::Method(_)))
+            || (name.contains('.') && !name.contains("::")))
 }
 
 impl<'a> RustImports<'a> {
@@ -159,6 +204,15 @@ impl<'a> ReferenceResolver<'a> {
             confidence: PROC_MACRO_CONFIDENCE,
             resolved_by: ResolvedBy::ExactMatch.as_str().to_string(),
         })
+    }
+
+    /// Resolves a call of the method `name` on a receiver of unknown type.
+    pub(super) fn resolve_rust_method(
+        &self,
+        uref: &UnresolvedRef,
+        name: &str,
+    ) -> Option<ResolvedRef> {
+        self.try_exact_name_match_simple(uref, name, Reachability::Unrestricted, EXACT_MATCH)
     }
 
     /// Whether `uref` shows that `node` is from the crate `part`.
@@ -263,7 +317,7 @@ impl<'a> ReferenceResolver<'a> {
             .copied()
             .filter(|node| node.kind != NodeKind::Function || self.can_name(uref, node))
             .collect();
-        let is_path = uref.reference_name.contains("::");
+        let is_path = rust_calls::spelling(&uref.reference_name).contains("::");
         if nameable
             .iter()
             .any(|node| !is_path || node.kind == NodeKind::Function)
@@ -277,7 +331,9 @@ impl<'a> ReferenceResolver<'a> {
     /// Whether the path written in `uref` can name the function `node`.
     fn can_name(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         let module = self.inline_module(node);
-        let Some((qualifier, _)) = uref.reference_name.rsplit_once("::") else {
+        // The form of a call has a `::` that the source does not have.
+        let written = rust_calls::spelling(&uref.reference_name);
+        let Some((qualifier, _)) = written.rsplit_once("::") else {
             return self.can_name_bare(uref, node, module);
         };
         if let Some(scope) = path_scope(qualifier) {

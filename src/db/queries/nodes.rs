@@ -1113,6 +1113,8 @@ impl Database {
     /// C++ functions and constructors that share a name with a call carrying an
     /// argument count keep theirs: the resolver reads parameter lists and
     /// default values.
+    /// A Rust function without `self` gets an empty signature, so that no call on
+    /// a receiver resolves to it.
     /// A Java `import static` keeps its signature so the resolver can tell it
     /// from a type import with the same name. A Python import that binds
     /// another name than the declaration's keeps its statement too.
@@ -1195,7 +1197,11 @@ impl Database {
                                        'template')
                               AND name IN (SELECT reference_leaf FROM unresolved_refs
                                            WHERE reference_name >= ?1 AND reference_name < ?2)
-                         THEN signature END AS signature,
+                         THEN signature
+                         WHEN (file_path LIKE '%.rs' OR file_path LIKE '%.rt')
+                              AND kind IN ('function', 'method')
+                              AND instr(signature, 'self') = 0
+                         THEN '' END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
                 params![

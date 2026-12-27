@@ -1,16 +1,20 @@
 //! Forms of a Rust call that its name alone does not show.
 //!
-//! `panic!()` runs a macro and not a function called `panic`. The extractor
+//! `panic!()` runs a macro and not a function called `panic`, and `x.parse()`
+//! runs a method and not a free function called `parse`. The extractor
 //! records the form in front of the name, and the resolver uses it to pick a
 //! target. Whoever reads the stored references gets the name as written.
 
 const MACRO_PREFIX: &str = "<rust-macro>::";
+const METHOD_PREFIX: &str = "<rust-method>::";
 
 /// A call with a form that limits its possible targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallForm<'r> {
     /// `path!(...)`, with the path as written.
     Macro(&'r str),
+    /// `receiver.name(...)`, with the name alone.
+    Method(&'r str),
 }
 
 /// The reference for a call of the macro `path`.
@@ -18,15 +22,21 @@ pub(super) fn encode_macro(path: &str) -> String {
     format!("{MACRO_PREFIX}{path}")
 }
 
+/// The reference for a call of the method `name` on some receiver.
+pub(super) fn encode_method(name: &str) -> String {
+    format!("{METHOD_PREFIX}{name}")
+}
+
 /// The form recorded in `reference`, if any.
 pub(crate) fn decode(reference: &str) -> Option<CallForm<'_>> {
-    reference.strip_prefix(MACRO_PREFIX).map(CallForm::Macro)
+    let macro_call = reference.strip_prefix(MACRO_PREFIX).map(CallForm::Macro);
+    macro_call.or_else(|| reference.strip_prefix(METHOD_PREFIX).map(CallForm::Method))
 }
 
 /// The reference as written in the source, without the form.
 pub(crate) fn spelling(reference: &str) -> &str {
     match decode(reference) {
-        Some(CallForm::Macro(path)) => path,
+        Some(CallForm::Macro(name) | CallForm::Method(name)) => name,
         None => reference,
     }
 }
@@ -37,12 +47,16 @@ mod tests {
     use crate::resolution::simple_ref_name;
 
     #[test]
-    fn a_macro_call_keeps_its_name_and_its_path() {
+    fn a_marked_call_keeps_its_name_and_its_path() {
         let encoded = encode_macro("std::panic");
         assert_eq!(decode(&encoded), Some(CallForm::Macro("std::panic")));
         assert_eq!(spelling(&encoded), "std::panic");
         assert_eq!(simple_ref_name(&encoded), "panic");
         assert_eq!(decode("std::panic"), None);
+        let encoded = encode_method("parse");
+        assert_eq!(decode(&encoded), Some(CallForm::Method("parse")));
+        assert_eq!(spelling(&encoded), "parse");
+        assert_eq!(simple_ref_name(&encoded), "parse");
         assert_eq!(spelling("std::panic"), "std::panic");
     }
 }
