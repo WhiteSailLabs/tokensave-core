@@ -1,5 +1,6 @@
 //! Rust calls that a name match alone would link to a crate the caller cannot
-//! use, or to a type it does not name (#136).
+//! use, or to a type it does not name (#136), and calls into the standard
+//! library, which every crate can use (#159).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -408,4 +409,98 @@ async fn a_library_outside_of_src_can_use_every_folder() {
         calls(&ts).await,
         edges(&["lib.rs::text -> examples/mod.rs::Recorder::replace_all"])
     );
+}
+
+const PROCESS: &str = "pub struct Command;\n\
+    impl Command { pub fn new(_program: &str) -> Command { Command } }\n";
+
+const RUNS_CARGO: &str = "use std::process::Command;\n\
+    pub fn run_cargo() { Command::new(\"cargo\"); }\n";
+
+const RUN_CARGO_LINK: &str =
+    "tool/src/lib.rs::run_cargo -> library/std/src/process.rs::Command::new";
+
+#[tokio::test]
+async fn a_crate_can_use_the_standard_library_without_declaring_it() {
+    for tool in ["", "[dependencies]\nother = \"1\"\n"] {
+        let (_dir, ts) = indexed(&[
+            ("library/std/Cargo.toml", &manifest("std", "")),
+            ("library/std/src/lib.rs", "pub mod process;\n"),
+            ("library/std/src/process.rs", PROCESS),
+            ("tool/Cargo.toml", &manifest("tool", tool)),
+            ("tool/src/lib.rs", RUNS_CARGO),
+        ])
+        .await;
+        assert_eq!(calls(&ts).await, edges(&[RUN_CARGO_LINK]), "{tool}");
+    }
+}
+
+/// `core` counts only as a part of `std`, and the other dependencies of `std`
+/// and its test files do not count at all.
+#[tokio::test]
+async fn only_the_standard_library_needs_no_declaration() {
+    let std = manifest(
+        "std",
+        "[dependencies]\ncore = { path = \"../core\" }\nunwind = { path = \"../unwind\" }\n",
+    );
+    let nothing = "pub fn nothing() {}\n";
+    for (std, recorder, expected) in [
+        (Some(&std), "library/core/src/lib.rs", 1),
+        (Some(&std), "library/unwind/src/lib.rs", 0),
+        (Some(&std), "library/std/tests/support.rs", 0),
+        (Some(&std), "unrelated/src/lib.rs", 0),
+        (None, "library/core/src/lib.rs", 0),
+    ] {
+        let core = manifest("core", "");
+        let unwind = manifest("unwind", "");
+        let unrelated = manifest("unrelated", "");
+        let tool = manifest("tool", "");
+        let mut files: Vec<(&str, &str)> = vec![
+            ("library/core/Cargo.toml", &core),
+            ("library/unwind/Cargo.toml", &unwind),
+            ("unrelated/Cargo.toml", &unrelated),
+            ("tool/Cargo.toml", &tool),
+            ("tool/src/lib.rs", USES_RECORDER_NAMES),
+            (recorder, RECORDER),
+        ];
+        if let Some(std) = std {
+            files.push(("library/std/Cargo.toml", std));
+            files.push(("library/std/src/lib.rs", nothing));
+        }
+        let (_dir, ts) = indexed(&files).await;
+        assert_eq!(calls(&ts).await.len(), expected, "{recorder}");
+    }
+}
+
+/// The first revision of the crate rule had no links to the standard library.
+#[tokio::test]
+async fn an_index_from_the_first_crate_rule_gains_its_missing_links() {
+    let (_dir, ts) = indexed(&[
+        ("library/std/Cargo.toml", &manifest("std", "")),
+        ("library/std/src/lib.rs", "pub mod process;\n"),
+        ("library/std/src/process.rs", PROCESS),
+        ("tool/Cargo.toml", &manifest("tool", "")),
+        ("tool/src/lib.rs", RUNS_CARGO),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("nodes");
+    let caller = nodes
+        .iter()
+        .find(|node| node.name == "run_cargo")
+        .expect("caller");
+    ts.db()
+        .delete_edges_by_source(&caller.id)
+        .await
+        .expect("delete the link");
+    let stored = ts.db().get_metadata("rust_crates").await.expect("metadata");
+    let stored = stored.expect("fingerprint");
+    let (_, packages) = stored.split_once(':').expect("revision");
+    ts.db()
+        .set_metadata("rust_crates", &format!("1:{packages}"))
+        .await
+        .expect("restore the first revision");
+    assert_eq!(calls(&ts).await, edges(&[]));
+
+    ts.sync().await.expect("sync");
+    assert_eq!(calls(&ts).await, edges(&[RUN_CARGO_LINK]));
 }
