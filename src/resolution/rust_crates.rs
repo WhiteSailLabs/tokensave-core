@@ -33,7 +33,10 @@ const PRIVATE_DEPENDENCIES: [&str; 4] = [
 const STANDARD_LIBRARY: &str = "std";
 
 /// Dependencies of [`STANDARD_LIBRARY`] that every crate can use as well.
-const STANDARD_LIBRARY_PARTS: [&str; 2] = ["core", "alloc"];
+const STANDARD_LIBRARY_PARTS: [&str; 2] = [CORE, "alloc"];
+
+/// The part that every other part is built on.
+const CORE: &str = "core";
 
 /// The package that depends on everything that ships with the compiler.
 const SYSROOT: &str = "sysroot";
@@ -50,7 +53,12 @@ const PRIVATE_TARGETS: [&str; 4] = ["tests", "benches", "examples", "build.rs"];
 ///
 /// Every package can use the standard library when the project contains it: a
 /// package `std`, and the packages `core` and `alloc` next to it that it depends
-/// on. Without such a `std`, `core` and `alloc` are names like any other. The
+/// on. Without such a `std`, `core` and `alloc` are names like any other.
+///
+/// A package `std` counts if it has no dependencies or if it depends on a `core`
+/// next to it. With other dependencies only, it is an unrelated package with
+/// that name. This also excludes the real `std` when the project or the index
+/// does not contain its `core`: crates then have to declare it. The
 /// remaining dependencies of `std` stay hidden, and the packages that make up
 /// the standard library cannot use the parts that are built on them.
 ///
@@ -434,6 +442,9 @@ fn with_dependencies(
 fn standard_library(packages: &[Package], by_name: &PackagesByName<'_>) -> Vec<LibraryPart> {
     let mut found = BTreeSet::new();
     for &index in by_name.get(STANDARD_LIBRARY).into_iter().flatten() {
+        if !is_standard_library(packages, by_name, index) {
+            continue;
+        }
         found.insert(index);
         for name in STANDARD_LIBRARY_PARTS {
             found.extend(dependencies_beside(packages, by_name, index, name));
@@ -442,12 +453,22 @@ fn standard_library(packages: &[Package], by_name: &PackagesByName<'_>) -> Vec<L
     library_parts(packages, by_name, found)
 }
 
+/// Whether the package `std` at `index` is the standard library, by its
+/// dependencies. One that cannot be determined counts as unrelated.
+fn is_standard_library(packages: &[Package], by_name: &PackagesByName<'_>, index: usize) -> bool {
+    let package = &packages[index];
+    (package.is_complete && package.normal.is_empty())
+        || dependencies_beside(packages, by_name, index, CORE)
+            .next()
+            .is_some()
+}
+
 /// The packages that a file can use without a dependency if it names them.
 fn named_parts(packages: &[Package], by_name: &PackagesByName<'_>) -> Vec<LibraryPart> {
     let mut found = BTreeSet::new();
     for &index in by_name.get(SYSROOT).into_iter().flatten() {
         let mut std = dependencies_beside(packages, by_name, index, STANDARD_LIBRARY);
-        if std.next().is_none() {
+        if !std.any(|std| is_standard_library(packages, by_name, std)) {
             continue;
         }
         for name in NAMED_PARTS {
@@ -651,13 +672,44 @@ mod tests {
     }
 
     #[test]
+    fn a_package_named_std_with_unrelated_dependencies_must_be_declared() {
+        for (dependencies, core) in [
+            ("serde = \"1\"\n", "library/core"),
+            ("helper = { path = \"../helper\" }\n", "library/core"),
+            ("unknown.workspace = true\n", "library/core"),
+            // `core` is not in the project, or is another one.
+            ("core = { path = \"../core\" }\n", "library/other"),
+            ("core = { path = \"../../engine/core\" }\n", "engine/core"),
+        ] {
+            let std = format!("[dependencies]\n{dependencies}");
+            let packages = [
+                ("tool", ""),
+                (
+                    "user",
+                    "[dependencies]\nstd = { path = \"../library/std\" }\n",
+                ),
+                ("library/std", std.as_str()),
+                ("library/helper", ""),
+                (core, ""),
+            ];
+            assert!(usable(&packages, "tool").is_empty(), "{dependencies}");
+            let declared = usable(&packages, "user");
+            assert!(declared.contains(&"library/std"), "{dependencies}");
+        }
+    }
+
+    #[test]
     fn an_unknown_dependency_of_std_does_not_lift_the_limits_of_other_crates() {
         let packages = [
             ("tool", ""),
-            ("library/std", "[dependencies]\nunknown.workspace = true\n"),
+            (
+                "library/std",
+                "[dependencies]\ncore = { path = \"../core\" }\nunknown.workspace = true\n",
+            ),
+            ("library/core", ""),
             ("unrelated", ""),
         ];
-        assert_eq!(usable(&packages, "tool"), ["library/std"]);
+        assert_eq!(usable(&packages, "tool"), ["library/std", "library/core"]);
     }
 
     /// The name that a file of `from` needs to use the package at `to`.
