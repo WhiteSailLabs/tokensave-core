@@ -32,10 +32,9 @@ pub(super) const RELATIVE_PATH_SEGMENTS: &[&str] = &["crate", "self", "super", "
 /// File stems that stand for their directory (`foo/mod.rs` is module `foo`).
 pub(super) const DIRECTORY_MODULE_STEMS: &[&str] = &["mod", "lib", "main", "index", "__init__"];
 
-/// Rust path roots that name the standard library, whose items usually have no
-/// node in a project graph. A call through a fully written path, such as
-/// `std::process::Command::new()`, stays unresolved even when the project
-/// contains the library.
+/// Rust path roots that name the standard library. A path such as
+/// `std::process::Command::new` never names an item of the project, unless the
+/// project contains the library itself (see `RustCrates::library_path`).
 pub(super) const RUST_EXTERNAL_ROOTS: &[&str] = &["std", "core", "alloc"];
 
 /// How many enclosing nodes a scope check walks up from a candidate. Bounds

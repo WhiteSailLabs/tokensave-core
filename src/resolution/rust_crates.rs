@@ -17,7 +17,7 @@ const MANIFEST: &str = "Cargo.toml";
 
 /// Changes when the rules below or the resolver's use of them change, so that
 /// existing indexes resolve their references again.
-const REVISION: &str = "2";
+const REVISION: &str = "3";
 
 const NORMAL_DEPENDENCIES: &str = "dependencies";
 
@@ -58,6 +58,8 @@ pub(crate) struct RustCrates {
     /// For each package, itself and the packages that it can use. `None` when
     /// they are not known.
     reachable: Vec<Option<HashSet<usize>>>,
+    /// The packages that every crate can use without a dependency.
+    standard_library: Vec<LibraryPart>,
     fingerprint: String,
 }
 
@@ -65,6 +67,16 @@ pub(crate) struct RustCrates {
 struct FilePackage {
     package: usize,
     is_private_target: bool,
+}
+
+/// A package of the standard library: `std`, `core` or `alloc`.
+#[derive(Debug)]
+struct LibraryPart {
+    package: usize,
+    dir: String,
+    name: String,
+    /// Itself and its normal dependencies, direct or not.
+    built_on: HashSet<usize>,
 }
 
 #[derive(Debug)]
@@ -113,9 +125,12 @@ impl RustCrates {
                 },
             );
         }
+        let by_name = packages_by_name(&packages);
+        let standard_library = standard_library(&packages, &by_name);
         Self {
             files,
-            reachable: reachable_packages(&packages),
+            reachable: reachable_packages(&packages, &by_name, &standard_library),
+            standard_library,
             fingerprint: fingerprint(&packages),
         }
     }
@@ -131,10 +146,47 @@ impl RustCrates {
         if from.package == to.package {
             return !to.is_private_target || from.is_private_target;
         }
-        !to.is_private_target
-            && self.reachable[from.package]
-                .as_ref()
-                .is_none_or(|reachable| reachable.contains(&to.package))
+        !to.is_private_target && self.can_use(from.package, to.package)
+    }
+
+    fn can_use(&self, from: usize, to: usize) -> bool {
+        self.reachable[from]
+            .as_ref()
+            .is_none_or(|reachable| reachable.contains(&to))
+    }
+
+    /// The path of the file `to` inside its package if code in `from` can name
+    /// its items through a path that starts with `root`, which is `std`, `core`
+    /// or `alloc`. `None` for a file outside of the standard library.
+    ///
+    /// `std` exports items of `core` and `alloc`, and `alloc` items of `core`,
+    /// so `to` can also be in a part that `root` is built on.
+    pub(crate) fn library_path<'p>(
+        &self,
+        from: &str,
+        root: &str,
+        to: &'p str,
+    ) -> Option<LibraryPath<'p>> {
+        let package = self.files.get(to)?.package;
+        let part = self.library_part(package)?;
+        let is_visible = self.standard_library.iter().any(|named| {
+            named.name == root
+                && named.built_on.contains(&package)
+                && self
+                    .files
+                    .get(from)
+                    .is_none_or(|from| self.can_use(from.package, named.package))
+        });
+        (is_visible && self.can_reach(from, to)).then(|| LibraryPath {
+            in_package: to[part.dir.len()..].trim_start_matches('/'),
+            is_in_root: part.name == root,
+        })
+    }
+
+    fn library_part(&self, package: usize) -> Option<&LibraryPart> {
+        self.standard_library
+            .iter()
+            .find(|part| part.package == package)
     }
 
     /// Identifies the packages and their dependencies. Empty without packages.
@@ -142,6 +194,16 @@ impl RustCrates {
     pub(crate) fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
+}
+
+/// Where a file of the standard library is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LibraryPath<'p> {
+    /// Relative to the package.
+    pub(crate) in_package: &'p str,
+    /// Whether the package is the one that the path starts with, and not one
+    /// whose items it exports.
+    pub(crate) is_in_root: bool,
 }
 
 /// The package names behind the entries of `[workspace.dependencies]`.
@@ -287,28 +349,30 @@ fn package_name(alias: &str, dependency: &Value) -> String {
 /// The indices of the packages with each name.
 type PackagesByName<'p> = HashMap<&'p str, Vec<usize>>;
 
-fn reachable_packages(packages: &[Package]) -> Vec<Option<HashSet<usize>>> {
+fn packages_by_name(packages: &[Package]) -> PackagesByName<'_> {
     let mut by_name = PackagesByName::new();
     for (index, package) in packages.iter().enumerate() {
         by_name.entry(&package.name).or_default().push(index);
     }
-    // Each part of the standard library with the packages that it is built on.
-    let mut parts: Vec<(usize, HashSet<usize>)> = Vec::new();
-    for part in standard_library(packages, &by_name) {
-        let built_on = with_dependencies(packages, &by_name, part, &BTreeSet::new());
-        parts.push((part, built_on));
-    }
+    by_name
+}
+
+fn reachable_packages(
+    packages: &[Package],
+    by_name: &PackagesByName<'_>,
+    standard_library: &[LibraryPart],
+) -> Vec<Option<HashSet<usize>>> {
     packages
         .iter()
         .enumerate()
         .map(|(index, package)| {
-            let mut reachable = with_dependencies(packages, &by_name, index, &package.private);
+            let mut reachable = with_dependencies(packages, by_name, index, &package.private);
             if !reachable.iter().all(|&found| packages[found].is_complete) {
                 return None;
             }
-            for (part, built_on) in &parts {
-                if !built_on.contains(&index) {
-                    reachable.insert(*part);
+            for part in standard_library {
+                if !part.built_on.contains(&index) {
+                    reachable.insert(part.package);
                 }
             }
             Some(reachable)
@@ -337,23 +401,37 @@ fn with_dependencies(
 }
 
 /// The packages that every crate can use without a dependency.
-fn standard_library(packages: &[Package], by_name: &PackagesByName<'_>) -> BTreeSet<usize> {
+fn standard_library(packages: &[Package], by_name: &PackagesByName<'_>) -> Vec<LibraryPart> {
     let mut found = BTreeSet::new();
     for &index in by_name.get(STANDARD_LIBRARY).into_iter().flatten() {
         found.insert(index);
-        let std = &packages[index];
         for name in STANDARD_LIBRARY_PARTS {
-            if !std.normal.contains(name) {
-                continue;
-            }
-            for &part in by_name.get(name).into_iter().flatten() {
-                if parent_dir(&packages[part].dir) == parent_dir(&std.dir) {
-                    found.insert(part);
-                }
-            }
+            found.extend(dependencies_beside(packages, by_name, index, name));
         }
     }
     found
+        .into_iter()
+        .map(|index| LibraryPart {
+            package: index,
+            dir: packages[index].dir.clone(),
+            name: packages[index].name.clone(),
+            built_on: with_dependencies(packages, by_name, index, &BTreeSet::new()),
+        })
+        .collect()
+}
+
+/// The packages called `name` in the directory next to the package at `index`,
+/// if that is one of its normal dependencies.
+fn dependencies_beside<'p>(
+    packages: &'p [Package],
+    by_name: &'p PackagesByName<'_>,
+    index: usize,
+    name: &str,
+) -> impl Iterator<Item = usize> + 'p {
+    let package = &packages[index];
+    let named = package.normal.contains(name).then(|| by_name.get(name));
+    let named = named.flatten().into_iter().flatten().copied();
+    named.filter(|&found| parent_dir(&packages[found].dir) == parent_dir(&package.dir))
 }
 
 fn fingerprint(packages: &[Package]) -> String {
