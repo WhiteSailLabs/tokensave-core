@@ -7,6 +7,7 @@
 
 const MACRO_PREFIX: &str = "<rust-macro>::";
 const METHOD_PREFIX: &str = "<rust-method>::";
+const SELF_PREFIX: &str = "self.";
 
 /// A call with a form that limits its possible targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,18 @@ pub(super) fn encode_macro(path: &str) -> String {
 /// The reference for a call of the method `name` on some receiver.
 pub(super) fn encode_method(name: &str) -> String {
     format!("{METHOD_PREFIX}{name}")
+}
+
+/// The reference for a call of the method `name` on `self`.
+pub(super) fn self_call(name: &str) -> String {
+    format!("{SELF_PREFIX}{name}")
+}
+
+/// The method that `reference` calls on `self`, not on one of its fields.
+pub(crate) fn self_method(reference: &str) -> Option<&str> {
+    reference
+        .strip_prefix(SELF_PREFIX)
+        .filter(|name| !name.contains(['.', ':']))
 }
 
 /// The form recorded in `reference`, if any.
@@ -58,5 +71,13 @@ mod tests {
         assert_eq!(spelling(&encoded), "parse");
         assert_eq!(simple_ref_name(&encoded), "parse");
         assert_eq!(spelling("std::panic"), "std::panic");
+    }
+
+    #[test]
+    fn a_call_on_self_is_told_from_a_call_on_a_field() {
+        assert_eq!(self_method(&self_call("run")), Some("run"));
+        for other in ["self.items.run", "self.run::<u8>", "run", "itself.run"] {
+            assert_eq!(self_method(other), None, "{other}");
+        }
     }
 }

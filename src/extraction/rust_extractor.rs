@@ -19,6 +19,9 @@ const RUST_ITEM_KEYWORDS: &[&str] = &[
     "fn", "struct", "enum", "trait", "impl", "use", "const", "static", "type", "mod",
 ];
 
+/// The node kind of `self`.
+const SELF_KIND: &str = "self";
+
 /// The macro that evaluates a configuration condition.
 const CFG_MACRO: &str = "cfg";
 
@@ -1620,6 +1623,15 @@ impl RustExtractor {
         }
     }
 
+    /// The callee as written. A call on `self` can span lines, which the
+    /// resolver does not expect between `self` and the method.
+    fn callee_name(state: &ExtractionState, callee: TsNode<'_>) -> String {
+        match callee.child_by_field_name("field") {
+            Some(method) if is_self_call(callee) => rust_calls::self_call(&state.node_text(method)),
+            _ => state.node_text(callee),
+        }
+    }
+
     fn extract_call_sites(state: &mut ExtractionState, node: TsNode<'_>, fn_node_id: &str) {
         let mut cursor = node.walk();
         if cursor.goto_first_child() {
@@ -1628,7 +1640,7 @@ impl RustExtractor {
                 match child.kind() {
                     "call_expression" => {
                         if let Some(callee) = child.child_by_field_name("function") {
-                            let callee_name = state.node_text(callee);
+                            let callee_name = Self::callee_name(state, callee);
                             state.unresolved_refs.push(UnresolvedRef {
                                 from_node_id: fn_node_id.to_string(),
                                 reference_name: callee_name.clone(),
@@ -1639,9 +1651,10 @@ impl RustExtractor {
                             });
                             // For dot-calls (e.g. `instance.method()`), also emit
                             // a ref with just the method name so the resolver can
-                            // match it against impl method definitions.
+                            // match it against impl method definitions. A call on
+                            // `self` is known to be one from its first ref.
                             if let Some(method_name) = callee_name.rsplit('.').next() {
-                                if method_name != callee_name {
+                                if method_name != callee_name && !is_self_call(callee) {
                                     let reference_name = if callee.kind() == "field_expression" {
                                         rust_calls::encode_method(method_name)
                                     } else {
@@ -1742,7 +1755,11 @@ impl RustExtractor {
                 if i + 1 < children.len() && children[i + 1].kind() == "token_tree" {
                     let mut callee_name = state.node_text(cur);
                     if i > 0 && children[i - 1].kind() == "." {
-                        callee_name = rust_calls::encode_method(&callee_name);
+                        callee_name = if i > 1 && children[i - 2].kind() == SELF_KIND {
+                            rust_calls::self_call(&callee_name)
+                        } else {
+                            rust_calls::encode_method(&callee_name)
+                        };
                     }
                     state.unresolved_refs.push(UnresolvedRef {
                         from_node_id: fn_node_id.to_string(),
@@ -2071,6 +2088,14 @@ fn is_item_macro_position(node: TsNode<'_>) -> bool {
         node.parent().map(|parent| parent.kind()),
         Some("source_file" | "declaration_list")
     )
+}
+
+/// Whether `callee` is `self.method`.
+fn is_self_call(callee: TsNode<'_>) -> bool {
+    callee.kind() == "field_expression"
+        && callee
+            .child_by_field_name("value")
+            .is_some_and(|receiver| receiver.kind() == SELF_KIND)
 }
 
 /// Returns the argument `token_tree` child of a `macro_invocation`.

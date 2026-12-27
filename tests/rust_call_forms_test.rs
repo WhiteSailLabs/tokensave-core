@@ -384,3 +384,64 @@ async fn an_ambiguous_call_on_a_receiver_lists_only_methods() {
         BTreeSet::from(["b/two.rs::Scope::load", "b/three.rs::Other::load"])
     );
 }
+
+/// `Real::ln` and another `ln`, which made the calls below ambiguous.
+const OWN_TRAIT: &str = "pub trait Real {\n    fn ln(self) -> Self;\n    fn len(&self);\n    \
+    fn log(self, base: Self) { self.ln(); }\n    \
+    fn lines(self) {\n        self\n            .ln();\n    }\n    \
+    fn in_macro(self) { assert!(self.ln()); }\n    \
+    fn common(&self) { self.len(); }\n    \
+    fn value(&self, base: Other) { base.ln(); }\n    \
+    fn field(&self) { self.base.ln(); }\n}\n";
+
+#[tokio::test]
+async fn a_call_on_self_in_a_trait_reaches_the_method_of_that_trait() {
+    let expected = edges(&[
+        "src/real.rs::Real::log -> src/real.rs::Real::ln",
+        "src/real.rs::Real::lines -> src/real.rs::Real::ln",
+        "src/real.rs::Real::in_macro -> src/real.rs::Real::ln",
+        "src/real.rs::Real::common -> src/real.rs::Real::len",
+    ]);
+    let other = "pub struct Float;\nimpl Float { pub fn ln(self) {} pub fn len(&self) {} }\n";
+    let (dir, ts) = indexed(&[("src/real.rs", OWN_TRAIT), ("src/float.rs", other)]).await;
+    assert_eq!(calls(&ts).await, expected);
+
+    // Another method with the name does not change the calls.
+    write(
+        dir.path(),
+        "src/more.rs",
+        "pub struct More;\nimpl More { pub fn ln(self) {} }\n",
+    );
+    ts.sync().await.expect("sync");
+    assert_eq!(calls(&ts).await, expected);
+}
+
+#[tokio::test]
+async fn a_call_on_self_outside_of_a_trait_is_resolved_by_name() {
+    let source = "pub struct Own;\nimpl Own {\n    pub fn step(&self) {}\n    \
+        pub fn go(&self) { self.step(); }\n}\n\
+        pub struct Generic<T>(T);\nimpl<T> Generic<T> {\n    pub fn other(&self) {}\n    \
+        pub fn go(&self) { self.other(); }\n}\n";
+    let (_dir, ts) = indexed(&[("src/lib.rs", source)]).await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&[
+            "src/lib.rs::Own::go -> src/lib.rs::Own::step",
+            "src/lib.rs::Generic<T>::go -> src/lib.rs::Generic<T>::other",
+        ])
+    );
+}
+
+/// A call in the arguments of a macro has no `Type::name` beside it.
+#[tokio::test]
+async fn a_test_with_the_name_of_a_method_does_not_hide_a_call_on_self() {
+    let send = "impl<T> Form<T> { pub fn send(&self) { assert!(self.validate()); } }\n\
+        #[cfg(test)]\nmod tests {\n    #[test]\n    fn validate() {}\n}\n";
+    let form = "pub struct Form<T>(T);\n\
+        impl<T> Form<T> { pub fn validate(&self) -> bool { true } }\n";
+    let (_dir, ts) = indexed(&[("src/send.rs", send), ("src/form.rs", form)]).await;
+    assert_eq!(
+        calls(&ts).await,
+        edges(&["src/send.rs::Form<T>::send -> src/form.rs::Form<T>::validate"])
+    );
+}

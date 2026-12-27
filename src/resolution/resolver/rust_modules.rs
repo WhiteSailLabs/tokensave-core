@@ -22,6 +22,7 @@ const SELF_PARAMETER: &str = "self";
 const PRELUDE_TYPES: [&str; 5] = ["Vec", "String", "Box", "Option", "Result"];
 
 const PROC_MACRO_CONFIDENCE: f64 = 0.9;
+const OWN_TRAIT_CONFIDENCE: f64 = 0.95;
 
 /// The attribute of a function that implements a function-like macro.
 const PROC_MACRO_ATTRIBUTE: &str = "proc_macro";
@@ -206,7 +207,36 @@ impl<'a> ReferenceResolver<'a> {
         })
     }
 
-    /// Resolves a call of the method `name` on a receiver of unknown type.
+    /// Resolves `self.name()` in a method that a trait provides to the method of
+    /// that trait. Its bounds are all that is known about `self`, so a method
+    /// of the same name elsewhere is no candidate.
+    ///
+    /// A method of a supertrait is resolved like any other, because the nodes do
+    /// not show the supertraits.
+    pub(super) fn resolve_rust_own_trait(
+        &self,
+        uref: &UnresolvedRef,
+        name: &str,
+    ) -> Option<ResolvedRef> {
+        let caller = self.node_id_cache.get(uref.from_node_id.as_str())?;
+        let owner = caller.parent_id.as_deref()?;
+        if self.node_id_cache.get(owner)?.kind != NodeKind::Trait {
+            return None;
+        }
+        let method = self.name_cache.get(name)?.iter().find(|node| {
+            node.kind == NodeKind::Method
+                && node.parent_id.as_deref() == Some(owner)
+                && !lacks_receiver(uref, node)
+        })?;
+        Some(ResolvedRef {
+            original: uref.clone(),
+            target_node_id: method.id.clone(),
+            confidence: OWN_TRAIT_CONFIDENCE,
+            resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
+        })
+    }
+
+    /// Resolves a call of the method `name` on a receiver that shows no type.
     pub(super) fn resolve_rust_method(
         &self,
         uref: &UnresolvedRef,
@@ -333,8 +363,9 @@ impl<'a> ReferenceResolver<'a> {
         let module = self.inline_module(node);
         // The form of a call has a `::` that the source does not have.
         let written = rust_calls::spelling(&uref.reference_name);
+        let written = rust_calls::self_method(written).unwrap_or(written);
         let Some((qualifier, _)) = written.rsplit_once("::") else {
-            return self.can_name_bare(uref, node, module);
+            return written.contains('.') || self.can_name_bare(uref, node, module);
         };
         if let Some(scope) = path_scope(qualifier) {
             // `path::parse` names an item of `path`, not of `path::tests`.
@@ -354,7 +385,6 @@ impl<'a> ReferenceResolver<'a> {
             return true;
         };
         if node.file_path != uref.file_path
-            || uref.reference_name.contains('.')
             || self.rust_imports.mentions(&uref.file_path, &module.name)
         {
             return true;

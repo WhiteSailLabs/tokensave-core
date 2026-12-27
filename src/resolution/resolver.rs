@@ -1094,6 +1094,13 @@ impl<'a> ReferenceResolver<'a> {
             Some(CallForm::Method(name)) => return self.resolve_rust_method(uref, name),
             None => {}
         }
+        if uref.reference_kind == EdgeKind::Calls && lang_from_path(&uref.file_path) == "rust" {
+            if let Some(name) = rust_calls::self_method(&uref.reference_name) {
+                return self
+                    .resolve_rust_own_trait(uref, name)
+                    .or_else(|| self.resolve_rust_method(uref, name));
+            }
+        }
         // Skip `Uses` edges whose reference name is a stdlib, external crate,
         // or wildcard import path. These create false cross-file edges when
         // two files both `use std::path::Path` — the resolver matches the name
