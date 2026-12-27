@@ -5,6 +5,7 @@
 //! without this step their calls bind to the test.
 
 use super::{lang_from_path, module_name, path_scope, HashMap, HashSet, MAX_SCOPE_OWNER_DEPTH};
+use super::{simple_ref_name, ResolvedBy, ResolvedRef};
 use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYPE};
 use crate::resolution::rust_crates::NAMED_PARTS;
 
@@ -16,8 +17,14 @@ const LANGUAGES_USABLE_FROM_RUST: [&str; 5] = ["rust", "c", "cpp", "proto", "unk
 /// Standard library types that need no import.
 const PRELUDE_TYPES: [&str; 5] = ["Vec", "String", "Box", "Option", "Result"];
 
-/// Every identifier in the `use` declarations of each Rust file.
+const PROC_MACRO_CONFIDENCE: f64 = 0.9;
+
+/// The attribute of a function that implements a function-like macro.
+const PROC_MACRO_ATTRIBUTE: &str = "proc_macro";
+
+/// What the source of each Rust file says about names, beyond declarations.
 ///
+/// The identifiers are those in its `use` declarations.
 /// Covers grouped, renamed and glob imports without parsing them. An identifier
 /// too many only leaves a candidate in place.
 #[derive(Default)]
@@ -27,6 +34,8 @@ pub(super) struct RustImports<'a> {
     aliases: HashSet<&'a str>,
     /// The `use` declarations of each file that start at one of [`NAMED_PARTS`].
     from_named_parts: HashMap<&'a str, Vec<&'a str>>,
+    /// The file and line of each `#[proc_macro]`.
+    proc_macros: HashSet<(&'a str, u32)>,
 }
 
 /// The identifiers in a `use` declaration, in source order.
@@ -59,6 +68,10 @@ pub(in crate::resolution) fn path_type(path: &str) -> Option<&str> {
 
 impl<'a> RustImports<'a> {
     pub(super) fn insert(&mut self, node: &'a Node) {
+        if node.kind == NodeKind::AnnotationUsage && node.name == PROC_MACRO_ATTRIBUTE {
+            self.proc_macros
+                .insert((node.file_path.as_str(), node.start_line));
+        }
         if node.kind == NodeKind::Use && lang_from_path(&node.file_path) == "rust" {
             self.by_file
                 .entry(node.file_path.as_str())
@@ -75,6 +88,13 @@ impl<'a> RustImports<'a> {
                     .push(&node.name);
             }
         }
+    }
+
+    /// Whether `node` is a function that implements a macro.
+    fn is_proc_macro(&self, node: &Node) -> bool {
+        node.kind == NodeKind::Function
+            && (node.attrs_start_line..=node.start_line)
+                .any(|line| self.proc_macros.contains(&(node.file_path.as_str(), line)))
     }
 
     /// Whether `file` imports `node` or its type from the crate `part`, by name
@@ -121,6 +141,24 @@ impl<'a> ReferenceResolver<'a> {
                         .rust_crates
                         .part_to_name(&uref.file_path, &node.file_path)
                         .is_some_and(|part| self.names_part(uref, part, node))))
+    }
+
+    /// Links a macro call to the function with `#[proc_macro]` that implements
+    /// it. The index has no `macro_rules!` definitions, and a function or method
+    /// with the name of the macro is something else.
+    pub(super) fn resolve_rust_macro(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
+        let mut implementations = self
+            .name_cache
+            .get(simple_ref_name(&uref.reference_name))?
+            .iter()
+            .filter(|node| self.rust_imports.is_proc_macro(node) && self.is_candidate(uref, node));
+        let only = implementations.next()?;
+        implementations.next().is_none().then(|| ResolvedRef {
+            original: uref.clone(),
+            target_node_id: only.id.clone(),
+            confidence: PROC_MACRO_CONFIDENCE,
+            resolved_by: ResolvedBy::ExactMatch.as_str().to_string(),
+        })
     }
 
     /// Whether `uref` shows that `node` is from the crate `part`.

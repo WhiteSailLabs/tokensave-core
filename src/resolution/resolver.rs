@@ -22,6 +22,7 @@ use super::constants::{
 use super::rust_crates::RustCrates;
 use crate::extraction::is_vue_option_member;
 use crate::extraction::python_imports::ImportEvidence;
+use crate::extraction::rust_calls::{self, CallForm};
 use crate::extraction::swift_constants::SWIFT_TRAILING_CLOSURE_LABEL;
 use crate::types::{
     AmbiguousCall, Edge, EdgeKind, Node, NodeKind, ResolutionResult, ResolvedBy, ResolvedRef,
@@ -1074,6 +1075,9 @@ impl<'a> ReferenceResolver<'a> {
             && crate::extraction::java_calls::is_method_reference(&uref.reference_name)
         {
             return self.resolve_java_method_reference(uref);
+        }
+        if let Some(CallForm::Macro(_)) = rust_calls::decode(&uref.reference_name) {
+            return self.resolve_rust_macro(uref);
         }
         // Skip `Uses` edges whose reference name is a stdlib, external crate,
         // or wildcard import path. These create false cross-file edges when
@@ -3391,6 +3395,7 @@ impl<'a> ReferenceResolver<'a> {
             EdgeKind::Calls | EdgeKind::DeferredCalls
         ) || self.is_java_extractor_bound_call(uref)
             || (is_java_method_call(uref) && !has_unknown_java_receiver(uref))
+            || rust_calls::decode(&uref.reference_name).is_some()
         {
             return None;
         }
