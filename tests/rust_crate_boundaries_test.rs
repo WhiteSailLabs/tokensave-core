@@ -444,12 +444,13 @@ async fn only_the_standard_library_needs_no_declaration() {
         "[dependencies]\ncore = { path = \"../core\" }\nunwind = { path = \"../unwind\" }\n",
     );
     let nothing = "pub fn nothing() {}\n";
+    let core_link = "tool/src/lib.rs::text -> library/core/src/lib.rs::Recorder::replace_all";
     for (std, recorder, expected) in [
-        (Some(&std), "library/core/src/lib.rs", 1),
-        (Some(&std), "library/unwind/src/lib.rs", 0),
-        (Some(&std), "library/std/tests/support.rs", 0),
-        (Some(&std), "unrelated/src/lib.rs", 0),
-        (None, "library/core/src/lib.rs", 0),
+        (Some(&std), "library/core/src/lib.rs", edges(&[core_link])),
+        (Some(&std), "library/unwind/src/lib.rs", edges(&[])),
+        (Some(&std), "library/std/tests/support.rs", edges(&[])),
+        (Some(&std), "unrelated/src/lib.rs", edges(&[])),
+        (None, "library/core/src/lib.rs", edges(&[])),
     ] {
         let core = manifest("core", "");
         let unwind = manifest("unwind", "");
@@ -468,7 +469,7 @@ async fn only_the_standard_library_needs_no_declaration() {
             files.push(("library/std/src/lib.rs", nothing));
         }
         let (_dir, ts) = indexed(&files).await;
-        assert_eq!(calls(&ts).await.len(), expected, "{recorder}");
+        assert_eq!(calls(&ts).await, expected, "{recorder}");
     }
 }
 

@@ -511,4 +511,21 @@ mod tests {
             assert_eq!(usable(packages, "tool"), expected, "{packages:?}");
         }
     }
+
+    /// The rule goes by the name, so it cannot tell which one is meant.
+    #[test]
+    fn every_package_named_std_can_be_used() {
+        let packages = [("tool", ""), ("library/std", ""), ("vendor/std", "")];
+        assert_eq!(usable(&packages, "tool"), ["library/std", "vendor/std"]);
+    }
+
+    #[test]
+    fn an_unknown_dependency_of_std_does_not_lift_the_limits_of_other_crates() {
+        let packages = [
+            ("tool", ""),
+            ("library/std", "[dependencies]\nunknown.workspace = true\n"),
+            ("unrelated", ""),
+        ];
+        assert_eq!(usable(&packages, "tool"), ["library/std"]);
+    }
 }
