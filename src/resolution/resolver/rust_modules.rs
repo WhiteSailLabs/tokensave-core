@@ -6,6 +6,7 @@
 
 use super::{lang_from_path, module_name, path_scope, HashMap, HashSet, MAX_SCOPE_OWNER_DEPTH};
 use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYPE};
+use crate::resolution::rust_crates::NAMED_PARTS;
 
 /// Languages whose declarations Rust code can use: C and C++ through a foreign
 /// function interface, and Protocol Buffers through generated types. A file of
@@ -24,6 +25,8 @@ pub(super) struct RustImports<'a> {
     by_file: HashMap<&'a str, HashSet<&'a str>>,
     /// Every name that some `use ... as name` in the project introduces.
     aliases: HashSet<&'a str>,
+    /// The `use` declarations of each file that start at one of [`NAMED_PARTS`].
+    from_named_parts: HashMap<&'a str, Vec<&'a str>>,
 }
 
 /// The identifiers in a `use` declaration, in source order.
@@ -62,7 +65,38 @@ impl<'a> RustImports<'a> {
                 .or_default()
                 .extend(identifiers(&node.name));
             self.aliases.extend(import_aliases(&node.name));
+            if identifiers(&node.name)
+                .next()
+                .is_some_and(|root| NAMED_PARTS.contains(&root))
+            {
+                self.from_named_parts
+                    .entry(node.file_path.as_str())
+                    .or_default()
+                    .push(&node.name);
+            }
         }
+    }
+
+    /// Whether `file` imports `node` or its type from the crate `part`, by name
+    /// or with a glob.
+    ///
+    /// The crate alone is not enough: next to `use proc_macro as pm`, a file can
+    /// import `Ident` from another crate.
+    fn imports_from_part(&self, file: &str, part: &str, node: &Node) -> bool {
+        let owner = node
+            .qualified_name
+            .rsplit("::")
+            .nth(1)
+            .and_then(|owner| owner.split('<').next());
+        self.from_named_parts
+            .get(file)
+            .into_iter()
+            .flatten()
+            .filter(|import| identifiers(import).next() == Some(part))
+            .any(|import| {
+                import.contains('*')
+                    || identifiers(import).any(|name| name == node.name || Some(name) == owner)
+            })
     }
 
     fn mentions(&self, file: &str, module: &str) -> bool {
@@ -77,8 +111,8 @@ impl<'a> ReferenceResolver<'a> {
     /// to each other and the caller's crate can use the crate of `node`. True
     /// for every reference in another language.
     ///
-    /// `proc_macro` and `test` need no dependency, but the file or the path has
-    /// to name them.
+    /// `proc_macro` and `test` need no dependency, but the path has to start with
+    /// them or the file has to import `node` or its type from them.
     pub(super) fn is_nameable_from_rust(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         lang_from_path(&uref.file_path) != "rust"
             || (LANGUAGES_USABLE_FROM_RUST.contains(&lang_from_path(&node.file_path))
@@ -86,16 +120,17 @@ impl<'a> ReferenceResolver<'a> {
                     || self
                         .rust_crates
                         .part_to_name(&uref.file_path, &node.file_path)
-                        .is_some_and(|part| self.names_crate(uref, part))))
+                        .is_some_and(|part| self.names_part(uref, part, node))))
     }
 
-    /// Whether `uref` starts with `name` or a `use` in its file has it.
-    fn names_crate(&self, uref: &UnresolvedRef, name: &str) -> bool {
-        self.rust_imports.mentions(&uref.file_path, name)
-            || uref
-                .reference_name
-                .split_once("::")
-                .is_some_and(|(root, _)| root == name)
+    /// Whether `uref` shows that `node` is from the crate `part`.
+    fn names_part(&self, uref: &UnresolvedRef, part: &str, node: &Node) -> bool {
+        uref.reference_name
+            .split_once("::")
+            .is_some_and(|(root, _)| root == part)
+            || self
+                .rust_imports
+                .imports_from_part(&uref.file_path, part, node)
     }
 
     /// Keeps the members of the type that a Rust call names.

@@ -651,6 +651,18 @@ async fn proc_macro_and_test_need_no_declaration_in_a_file_that_names_them() {
             "pub fn go() { proc_macro::Span::call_site(); }\n".into(),
             edges(&[called]),
         ),
+        (
+            Some(sysroot),
+            format!("use test::*;\n{bench}"),
+            edges(&[measured]),
+        ),
+        // `Span` is from another crate.
+        (
+            Some(sysroot),
+            "use proc_macro as pm;\nuse proc_macro2::Span;\npub fn go() { Span::call_site(); }\n"
+                .into(),
+            edges(&[]),
+        ),
         (None, format!("use test::Bencher;\n{bench}"), edges(&[])),
     ] {
         let sysroot = sysroot.map(|sections| manifest("sysroot", sections));

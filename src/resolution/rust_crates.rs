@@ -40,7 +40,7 @@ const SYSROOT: &str = "sysroot";
 
 /// Dependencies of [`SYSROOT`] that a file can use without a dependency once it
 /// names them, usually in a `use` declaration.
-const NAMED_PARTS: [&str; 2] = ["proc_macro", "test"];
+pub(crate) const NAMED_PARTS: [&str; 2] = ["proc_macro", "test"];
 
 /// Top-level parts of a package that its library and other packages cannot use,
 /// unless the manifest places the library or a program outside of `src`.
@@ -56,7 +56,7 @@ const PRIVATE_TARGETS: [&str; 4] = ["tests", "benches", "examples", "build.rs"];
 ///
 /// `proc_macro` and `test` need no dependency either, but their names are too
 /// common to go by. They count if the package `sysroot` next to that `std`
-/// depends on them and on `std`, and only for files that name them.
+/// depends on them and on `std`, and only for what a file names of them.
 ///
 /// Dependencies are followed only through packages of the project. A package
 /// reached through a crate outside the project counts as unreachable. A file
