@@ -30,6 +30,10 @@ impl TokenSave {
     /// adds at most one callee, the one with the most callers. A callee that
     /// is ranked lower moves up, and one that is ranked higher stays.
     ///
+    /// The caller can also be a test: a test in the results brings in the
+    /// function that it tests. A callee that is itself test code never
+    /// qualifies.
+    ///
     /// The first match never moves. A query of one word returns unchanged,
     /// because there the call edge adds no evidence that the callee's own text
     /// lacks. An added result carries the score of its caller, so the list can

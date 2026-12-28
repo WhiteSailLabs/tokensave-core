@@ -57,29 +57,42 @@ pub fn rename() {
 }
 ";
 
-/// Creates an index in which 40 functions match `url` better than the shared
-/// function does, so that its own text does not bring it into the results.
-async fn index_fixture() -> (TempDir, TokenSave) {
+/// Indexes a crate made of the given source files, by path below `src`.
+async fn index_files(files: &[(&str, &str)]) -> (TempDir, TokenSave) {
     let dir = TempDir::new().expect("create temp dir");
     let src = dir.path().join("src");
-    fs::create_dir_all(src.join("clone")).expect("create source dirs");
-    fs::write(src.join("clone/run.rs"), WRAPPER).expect("write wrapper");
-    fs::write(src.join("repo.rs"), SHARED).expect("write shared function");
-    fs::write(src.join("callers.rs"), CALLERS).expect("write callers");
-    fs::write(src.join("mock_test.rs"), "pub fn mock_remote_url() {}\n")
-        .expect("write test helper");
-    let pages: String = (0..40)
-        .map(|i| format!("pub fn url_{i:02}() {{}}\n"))
-        .collect();
-    fs::write(src.join("pages.rs"), pages).expect("write other matches");
-    fs::write(
-        src.join("lib.rs"),
-        "mod callers;\nmod clone {\n    mod run;\n}\nmod mock_test;\nmod pages;\nmod repo;\n",
-    )
-    .expect("write crate root");
+    for (path, content) in files {
+        let path = src.join(path);
+        fs::create_dir_all(path.parent().expect("source path has a parent"))
+            .expect("create source dir");
+        fs::write(path, content).expect("write source file");
+    }
     let ts = TokenSave::init(dir.path()).await.expect("init tokensave");
     ts.index_all().await.expect("index");
     (dir, ts)
+}
+
+/// Returns 40 functions that match `url` better than the shared function does,
+/// so that its own text does not bring it into the results.
+fn other_matches() -> String {
+    (0..40)
+        .map(|i| format!("pub fn url_{i:02}() {{}}\n"))
+        .collect()
+}
+
+async fn index_fixture() -> (TempDir, TokenSave) {
+    index_files(&[
+        (
+            "lib.rs",
+            "mod callers;\nmod clone {\n    mod run;\n}\nmod mock_test;\nmod pages;\nmod repo;\n",
+        ),
+        ("clone/run.rs", WRAPPER),
+        ("repo.rs", SHARED),
+        ("callers.rs", CALLERS),
+        ("mock_test.rs", "pub fn mock_remote_url() {}\n"),
+        ("pages.rs", &other_matches()),
+    ])
+    .await
 }
 
 fn names(results: &[SearchResult]) -> Vec<&str> {
@@ -118,7 +131,7 @@ async fn shared_function_follows_the_wrapper_that_matches_by_path() {
 }
 
 #[tokio::test]
-async fn a_smaller_limit_keeps_the_first_match() {
+async fn limit_one_returns_only_the_first_match() {
     let (_dir, ts) = index_fixture().await;
     let ten = ts.search("clone url", LIMIT).await.expect("search 10");
 
@@ -129,18 +142,100 @@ async fn a_smaller_limit_keeps_the_first_match() {
 
 #[tokio::test]
 async fn a_function_with_one_caller_is_not_treated_as_shared() {
-    let (_dir, ts) = index_fixture().await;
-    let paths = ["src/clone/run.rs".to_string()];
+    // Nothing calls the wrapper, so the helper has more callers than it has.
+    let (_dir, ts) = index_files(&[
+        (
+            "lib.rs",
+            "mod clone {\n    mod run;\n}\nmod pages;\nmod scheme;\n",
+        ),
+        (
+            "clone/run.rs",
+            "use crate::scheme::check_url_scheme;\n\n\
+             pub fn remote_url() {\n    check_url_scheme();\n}\n",
+        ),
+        ("scheme.rs", "pub fn check_url_scheme() {}\n"),
+        ("pages.rs", &other_matches()),
+    ])
+    .await;
 
-    let results = ts
-        .search_in_paths("remote url", LIMIT, &paths)
-        .await
-        .expect("search the wrapper file");
+    let results = ts.search("clone url", LIMIT).await.expect("search");
 
-    // The helper keeps the place that its own text gives it.
-    let wrapper = position(&results, "remote_url").expect("find the wrapper");
-    let helper = position(&results, "check_url_scheme").expect("find the helper");
-    assert_ne!(results[wrapper].score, results[helper].score);
+    assert!(position(&results, "remote_url").is_some());
+    assert_eq!(position(&results, "check_url_scheme"), None);
+}
+
+#[tokio::test]
+async fn a_test_in_the_results_brings_in_the_function_that_it_tests() {
+    let (_dir, ts) = index_files(&[
+        (
+            "lib.rs",
+            "mod callers;\n#[cfg(test)]\nmod clone_test;\nmod mock_test;\nmod pages;\nmod repo;\n",
+        ),
+        (
+            "clone_test.rs",
+            "use crate::repo::format_remote_url;\n\n\
+             #[test]\nfn builds_remote_url() {\n    format_remote_url();\n}\n",
+        ),
+        ("repo.rs", SHARED),
+        ("callers.rs", CALLERS),
+        ("mock_test.rs", "pub fn mock_remote_url() {}\n"),
+        ("pages.rs", &other_matches()),
+    ])
+    .await;
+
+    let results = ts.search("clone url", LIMIT).await.expect("search");
+
+    let test = position(&results, "builds_remote_url").expect("find the test");
+    let names = names(&results);
+    assert_eq!(names.get(test + 1), Some(&"format_remote_url"), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_shared_function_that_is_already_listed_moves_up_and_appears_once() {
+    const CALLING: &str = "\
+use crate::repo::format_remote_url;
+
+pub fn remote_url() {
+    format_remote_url();
+}
+";
+    const NOT_CALLING: &str = "pub fn remote_url() {}\n";
+
+    let mut distances = Vec::new();
+    for wrapper in [NOT_CALLING, CALLING] {
+        let (_dir, ts) = index_files(&[
+            (
+                "lib.rs",
+                "mod callers;\nmod clone {\n    mod page;\n    mod run;\n}\n\
+                 mod mock_test;\nmod repo;\n",
+            ),
+            ("clone/run.rs", wrapper),
+            (
+                "clone/page.rs",
+                "pub fn open_page_by_its_url() {}\npub fn close_page_by_its_url() {}\n",
+            ),
+            ("repo.rs", SHARED),
+            ("callers.rs", CALLERS),
+            ("mock_test.rs", "pub fn mock_remote_url() {}\n"),
+        ])
+        .await;
+
+        let results = ts.search("clone url", LIMIT).await.expect("search");
+
+        let names = names(&results);
+        let wrapper = position(&results, "remote_url").expect("find the wrapper");
+        let shared = position(&results, "format_remote_url").expect("find the shared function");
+        assert!(shared > wrapper, "{names:?}");
+        let listed = names.iter().filter(|name| **name == "format_remote_url");
+        assert_eq!(listed.count(), 1, "{names:?}");
+        distances.push(shared - wrapper);
+    }
+
+    assert!(
+        distances[0] > 1,
+        "listed lower by its own text: {distances:?}"
+    );
+    assert_eq!(distances[1], 1, "listed directly after its caller");
 }
 
 #[tokio::test]
