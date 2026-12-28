@@ -7,6 +7,7 @@ mod frameworks;
 mod java;
 mod js_classes;
 mod python_imports;
+mod rust_library;
 mod rust_modules;
 
 pub(super) use python_imports::{imports, module_path, Import};
@@ -1268,6 +1269,9 @@ impl<'a> ReferenceResolver<'a> {
                 .reference_name
                 .rsplit_once("::")
                 .unwrap_or(("", &uref.reference_name));
+            if rust_library::is_library_path(uref) {
+                return self.resolve_library_path(uref);
+            }
             if self.is_unresolvable_path(uref, qualifier) {
                 return None;
             }
@@ -3215,18 +3219,9 @@ impl<'a> ReferenceResolver<'a> {
     /// `Self::Error` and `V::Value` are associated types: their last segment
     /// is no evidence for a project type named `Error` or `Value`, and binding
     /// them that way was a recurring SCIP contradiction (#1109). The same goes
-    /// for a qualified projection (`<V as Visitor>::Value`), a type parameter
-    /// (an upper-case qualifier that names nothing in the graph), and a
-    /// standard-library path (`std::io::Error`, Rust only).
+    /// for a qualified projection (`<V as Visitor>::Value`) and a type parameter
+    /// (an upper-case qualifier that names nothing in the graph).
     fn is_unresolvable_path(&self, uref: &UnresolvedRef, qualifier: &str) -> bool {
-        if lang_from_path(&uref.file_path) == "rust"
-            && qualifier
-                .split("::")
-                .next()
-                .is_some_and(|root| RUST_EXTERNAL_ROOTS.contains(&root))
-        {
-            return true;
-        }
         if !matches!(uref.reference_kind, EdgeKind::TypeOf | EdgeKind::Returns) {
             return false;
         }
