@@ -21,7 +21,7 @@ mod routes;
 use nodes::FileRows;
 pub use nodes::NodeFilter;
 mod search;
-pub(crate) use search::to_fts_match_query;
+pub(crate) use search::{to_fts_match_query, CalleeName};
 mod stats;
 mod unresolved;
 
