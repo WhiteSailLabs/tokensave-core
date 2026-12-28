@@ -62,20 +62,30 @@ impl Database {
         &self,
         documents: &[ExecutableBodyDocument],
     ) -> Result<()> {
+        self.replace_executable_body_documents(&[], documents).await
+    }
+
+    /// Replaces the bodies of `file_paths` with `documents` in one transaction.
+    pub(crate) async fn replace_executable_body_documents(
+        &self,
+        file_paths: &[&str],
+        documents: &[ExecutableBodyDocument],
+    ) -> Result<()> {
         crate::profile::measure_write(
             DbOp::InsertExecutableBodyDocuments,
             documents.len(),
-            self.insert_executable_body_documents_unprofiled(documents),
+            self.replace_executable_body_documents_unprofiled(file_paths, documents),
         )
         .await
     }
 
-    /// Unprofiled body of [`Self::insert_executable_body_documents`].
-    async fn insert_executable_body_documents_unprofiled(
+    /// Unprofiled body of [`Self::replace_executable_body_documents`].
+    async fn replace_executable_body_documents_unprofiled(
         &self,
+        file_paths: &[&str],
         documents: &[ExecutableBodyDocument],
     ) -> Result<()> {
-        if documents.is_empty() {
+        if file_paths.is_empty() && documents.is_empty() {
             return Ok(());
         }
         let tx = self
@@ -85,6 +95,15 @@ impl Database {
                 message: format!("failed to begin executable body insert: {e}"),
                 operation: "insert_executable_body_documents".to_string(),
             })?;
+        if !file_paths.is_empty() {
+            // The index has no key for the path, so every statement reads all of it.
+            tx.execute(
+                "DELETE FROM executable_body_fts
+                 WHERE file_path IN (SELECT value FROM json_each(?1))",
+                params![serde_json::to_string(file_paths)?],
+            )
+            .await?;
+        }
         let stmt = self
             .conn()
             .prepare(

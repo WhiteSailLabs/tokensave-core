@@ -5,7 +5,9 @@
 //! without this step their calls bind to the test.
 
 use super::{lang_from_path, module_name, path_scope, HashMap, HashSet, MAX_SCOPE_OWNER_DEPTH};
+use super::{simple_ref_name, Reachability, ResolvedBy, ResolvedRef, EXACT_MATCH};
 use super::{EdgeKind, Node, NodeKind, ReferenceResolver, UnresolvedRef, SELF_TYPE};
+use crate::extraction::rust_calls::{self, CallForm};
 use crate::resolution::rust_crates::NAMED_PARTS;
 
 /// Languages whose declarations Rust code can use: C and C++ through a foreign
@@ -13,11 +15,21 @@ use crate::resolution::rust_crates::NAMED_PARTS;
 /// an unknown language is not excluded.
 const LANGUAGES_USABLE_FROM_RUST: [&str; 5] = ["rust", "c", "cpp", "proto", "unknown"];
 
+/// The parameter that takes the receiver of a method call.
+const SELF_PARAMETER: &str = "self";
+
 /// Standard library types that need no import.
 const PRELUDE_TYPES: [&str; 5] = ["Vec", "String", "Box", "Option", "Result"];
 
-/// Every identifier in the `use` declarations of each Rust file.
+const PROC_MACRO_CONFIDENCE: f64 = 0.9;
+const OWN_TRAIT_CONFIDENCE: f64 = 0.95;
+
+/// The attribute of a function that implements a function-like macro.
+const PROC_MACRO_ATTRIBUTE: &str = "proc_macro";
+
+/// What the source of each Rust file says about names, beyond declarations.
 ///
+/// The identifiers are those in its `use` declarations.
 /// Covers grouped, renamed and glob imports without parsing them. An identifier
 /// too many only leaves a candidate in place.
 #[derive(Default)]
@@ -27,6 +39,8 @@ pub(super) struct RustImports<'a> {
     aliases: HashSet<&'a str>,
     /// The `use` declarations of each file that start at one of [`NAMED_PARTS`].
     from_named_parts: HashMap<&'a str, Vec<&'a str>>,
+    /// The file and line of each `#[proc_macro]`.
+    proc_macros: HashSet<(&'a str, u32)>,
 }
 
 /// The identifiers in a `use` declaration, in source order.
@@ -57,8 +71,53 @@ pub(in crate::resolution) fn path_type(path: &str) -> Option<&str> {
     (name != SELF_TYPE && name.starts_with(char::is_uppercase)).then_some(name)
 }
 
+/// Whether `uref` is a Rust call on a receiver and `node` cannot take one: a
+/// function without a `self` parameter.
+///
+/// The extractor writes a call on a receiver of known type as `Type::name`. No
+/// path through a type names a free function either.
+///
+/// Methods in an `impl` that the grammar cannot read are indexed as functions,
+/// so the kind alone does not decide.
+pub(super) fn lacks_receiver(uref: &UnresolvedRef, node: &Node) -> bool {
+    let is_function = node.kind == NodeKind::Function;
+    if !(is_function || node.kind == NodeKind::Method) {
+        return false;
+    }
+    let is_ruled_out = has_receiver(uref) || (is_function && calls_through_type(uref));
+    if !is_ruled_out {
+        return false;
+    }
+    if lang_from_path(&node.file_path) != "rust" {
+        return is_function;
+    }
+    // The database returns an empty signature for a function without `self` and
+    // none for any other (`Database::get_all_nodes_for_resolution`).
+    node.signature
+        .as_deref()
+        .is_some_and(|signature| !signature.contains(SELF_PARAMETER))
+}
+
+fn calls_through_type(uref: &UnresolvedRef) -> bool {
+    uref.reference_kind == EdgeKind::Calls
+        && lang_from_path(&uref.file_path) == "rust"
+        && path_type(&uref.reference_name).is_some()
+}
+
+fn has_receiver(uref: &UnresolvedRef) -> bool {
+    let name = uref.reference_name.as_str();
+    uref.reference_kind == EdgeKind::Calls
+        && lang_from_path(&uref.file_path) == "rust"
+        && (matches!(rust_calls::decode(name), Some(CallForm::Method(_)))
+            || (name.contains('.') && !name.contains("::")))
+}
+
 impl<'a> RustImports<'a> {
     pub(super) fn insert(&mut self, node: &'a Node) {
+        if node.kind == NodeKind::AnnotationUsage && node.name == PROC_MACRO_ATTRIBUTE {
+            self.proc_macros
+                .insert((node.file_path.as_str(), node.start_line));
+        }
         if node.kind == NodeKind::Use && lang_from_path(&node.file_path) == "rust" {
             self.by_file
                 .entry(node.file_path.as_str())
@@ -75,6 +134,13 @@ impl<'a> RustImports<'a> {
                     .push(&node.name);
             }
         }
+    }
+
+    /// Whether `node` is a function that implements a macro.
+    fn is_proc_macro(&self, node: &Node) -> bool {
+        node.kind == NodeKind::Function
+            && (node.attrs_start_line..=node.start_line)
+                .any(|line| self.proc_macros.contains(&(node.file_path.as_str(), line)))
     }
 
     /// Whether `file` imports `node` or its type from the crate `part`, by name
@@ -121,6 +187,62 @@ impl<'a> ReferenceResolver<'a> {
                         .rust_crates
                         .part_to_name(&uref.file_path, &node.file_path)
                         .is_some_and(|part| self.names_part(uref, part, node))))
+    }
+
+    /// Links a macro call to the function with `#[proc_macro]` that implements
+    /// it. The index has no `macro_rules!` definitions, and a function or method
+    /// with the name of the macro is something else.
+    pub(super) fn resolve_rust_macro(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
+        let mut implementations = self
+            .name_cache
+            .get(simple_ref_name(&uref.reference_name))?
+            .iter()
+            .filter(|node| self.rust_imports.is_proc_macro(node) && self.is_candidate(uref, node));
+        let only = implementations.next()?;
+        implementations.next().is_none().then(|| ResolvedRef {
+            original: uref.clone(),
+            target_node_id: only.id.clone(),
+            confidence: PROC_MACRO_CONFIDENCE,
+            resolved_by: ResolvedBy::ExactMatch.as_str().to_string(),
+        })
+    }
+
+    /// Resolves `self.name()` in a method that a trait provides to the method of
+    /// that trait. Its bounds are all that is known about `self`, so a method
+    /// of the same name elsewhere is no candidate.
+    ///
+    /// A method of a supertrait is resolved like any other, because the nodes do
+    /// not show the supertraits.
+    pub(super) fn resolve_rust_own_trait(
+        &self,
+        uref: &UnresolvedRef,
+        name: &str,
+    ) -> Option<ResolvedRef> {
+        let caller = self.node_id_cache.get(uref.from_node_id.as_str())?;
+        let owner = caller.parent_id.as_deref()?;
+        if self.node_id_cache.get(owner)?.kind != NodeKind::Trait {
+            return None;
+        }
+        let method = self.name_cache.get(name)?.iter().find(|node| {
+            node.kind == NodeKind::Method
+                && node.parent_id.as_deref() == Some(owner)
+                && !lacks_receiver(uref, node)
+        })?;
+        Some(ResolvedRef {
+            original: uref.clone(),
+            target_node_id: method.id.clone(),
+            confidence: OWN_TRAIT_CONFIDENCE,
+            resolved_by: ResolvedBy::QualifiedMatch.as_str().to_string(),
+        })
+    }
+
+    /// Resolves a call of the method `name` on a receiver that shows no type.
+    pub(super) fn resolve_rust_method(
+        &self,
+        uref: &UnresolvedRef,
+        name: &str,
+    ) -> Option<ResolvedRef> {
+        self.try_exact_name_match_simple(uref, name, Reachability::Unrestricted, EXACT_MATCH)
     }
 
     /// Whether `uref` shows that `node` is from the crate `part`.
@@ -225,7 +347,7 @@ impl<'a> ReferenceResolver<'a> {
             .copied()
             .filter(|node| node.kind != NodeKind::Function || self.can_name(uref, node))
             .collect();
-        let is_path = uref.reference_name.contains("::");
+        let is_path = rust_calls::spelling(&uref.reference_name).contains("::");
         if nameable
             .iter()
             .any(|node| !is_path || node.kind == NodeKind::Function)
@@ -239,8 +361,11 @@ impl<'a> ReferenceResolver<'a> {
     /// Whether the path written in `uref` can name the function `node`.
     fn can_name(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         let module = self.inline_module(node);
-        let Some((qualifier, _)) = uref.reference_name.rsplit_once("::") else {
-            return self.can_name_bare(uref, node, module);
+        // The form of a call has a `::` that the source does not have.
+        let written = rust_calls::spelling(&uref.reference_name);
+        let written = rust_calls::self_method(written).unwrap_or(written);
+        let Some((qualifier, _)) = written.rsplit_once("::") else {
+            return written.contains('.') || self.can_name_bare(uref, node, module);
         };
         if let Some(scope) = path_scope(qualifier) {
             // `path::parse` names an item of `path`, not of `path::tests`.
@@ -260,7 +385,6 @@ impl<'a> ReferenceResolver<'a> {
             return true;
         };
         if node.file_path != uref.file_path
-            || uref.reference_name.contains('.')
             || self.rust_imports.mentions(&uref.file_path, &module.name)
         {
             return true;
