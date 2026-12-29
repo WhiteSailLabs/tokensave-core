@@ -1091,7 +1091,13 @@ fn is_gitlink(dir: &Path) -> bool {
     let Ok(repo) = gix::discover(parent) else {
         return false;
     };
-    let Some(relative) = repo.workdir().and_then(|root| dir.strip_prefix(root).ok()) else {
+    // gix drops the `\\?\` prefix of a Windows path, so the two paths compare
+    // only in canonical form. The name of `dir` itself is kept as scanned.
+    let Some(relative) = repo.workdir().and_then(|root| {
+        let root = root.canonicalize().ok()?;
+        let parent = parent.canonicalize().ok()?;
+        Some(parent.strip_prefix(root).ok()?.join(dir.file_name()?))
+    }) else {
         return false;
     };
     let Ok(path) = gix::path::into_bstr(relative) else {
