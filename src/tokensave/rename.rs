@@ -18,6 +18,7 @@ use serde::Serialize;
 use tree_sitter::{Language, Parser, Tree};
 
 use crate::errors::{Result, TokenSaveError};
+use crate::extraction::{cpp_overloads, python_imports};
 use crate::types::{EdgeKind, FileKind, Node, NodeKind, ResolvedBy, UnresolvedRef};
 
 use super::TokenSave;
@@ -1242,11 +1243,19 @@ impl TokenSave {
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            let refs = self.db.get_unresolved_refs_for_sources(&source_ids).await?;
+            let refs = self
+                .db
+                .get_raw_unresolved_refs_for_sources(&source_ids)
+                .await?;
             let mut refs_by_key: HashMap<(&str, u32, EdgeKind), Vec<&UnresolvedRef>> =
                 HashMap::new();
+            let mut alias_sites: HashSet<(&str, u32, EdgeKind)> = HashSet::new();
             for r in &refs {
-                if last_segment(&r.reference_name) == old_name {
+                let stored = cpp_overloads::spelling(&r.reference_name);
+                let spelling = python_imports::spelling(stored);
+                if spelling.len() != stored.len() && last_segment(spelling) != old_name {
+                    alias_sites.insert((r.from_node_id.as_str(), r.line, r.reference_kind));
+                } else if last_segment(spelling) == old_name {
                     refs_by_key
                         .entry((r.from_node_id.as_str(), r.line, r.reference_kind))
                         .or_default()
@@ -1349,6 +1358,12 @@ impl TokenSave {
                          line of the reference, not which occurrence",
                         tokens.len()
                     ));
+                }
+                // A Python import alias keeps its name, so its uses need no edit.
+                if tokens.is_empty()
+                    && alias_sites.contains(&(edge.source.as_str(), line, edge.kind))
+                {
+                    continue;
                 }
                 if tokens.is_empty() {
                     plan.sites.push(make_site(

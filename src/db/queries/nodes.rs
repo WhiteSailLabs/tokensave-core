@@ -1,7 +1,18 @@
 //! Node CRUD queries.
 use super::*;
+use crate::extraction::python_imports;
 use crate::profile::DbOp;
 use std::fmt::Write as _;
+
+/// Restores the source spelling of Python calls through an import.
+fn spell_python_references(calls: &mut [AmbiguousCall]) {
+    for call in calls {
+        let spelling = python_imports::spelling(&call.reference_name);
+        if spelling.len() != call.reference_name.len() {
+            call.reference_name = spelling.to_string();
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Node operations
@@ -134,6 +145,17 @@ impl NodeFilter {
     }
 }
 
+/// Which rows of a file to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileRows {
+    /// Everything, with the record of the file.
+    All,
+    /// Everything that extraction and resolution write.
+    Graph,
+    /// Like [`Self::Graph`], but the searchable bodies stay.
+    GraphExceptBodies,
+}
+
 impl Database {
     /// Inserts or replaces a single node.
     pub async fn insert_node(&self, node: &Node) -> Result<()> {
@@ -239,7 +261,6 @@ impl Database {
         let mut sql = String::with_capacity(
             nodes_ref.len() * 400 + surviving_edges.len() * 120 + files.len() * 120,
         );
-        sql.push_str("BEGIN;\n");
 
         // Nodes
         for chunk in nodes_ref.chunks(200) {
@@ -377,16 +398,13 @@ impl Database {
             sql.push_str(";\n");
         }
 
-        sql.push_str("COMMIT;\n");
-
-        self.conn()
-            .execute_batch(&sql)
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to bulk insert: {e}"),
-                operation: "insert_all".to_string(),
-            })?;
-        Ok(())
+        let failed = |e: libsql::Error| TokenSaveError::Database {
+            message: format!("failed to bulk insert: {e}"),
+            operation: "insert_all".to_string(),
+        };
+        let tx = self.begin_write().await.map_err(failed)?;
+        tx.execute_batch(&sql).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)
     }
 
     /// Inserts nodes using a prepared statement: parse SQL once, then
@@ -406,8 +424,8 @@ impl Database {
             return Ok(());
         }
 
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin: {e}"),
@@ -470,13 +488,10 @@ impl Database {
             stmt.reset();
         }
 
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to commit: {e}"),
-                operation: "insert_nodes".to_string(),
-            })?;
+        tx.commit().await.map_err(|e| TokenSaveError::Database {
+            message: format!("failed to commit: {e}"),
+            operation: "insert_nodes".to_string(),
+        })?;
         Ok(())
     }
 
@@ -718,7 +733,7 @@ impl Database {
             return Ok(());
         }
         let _write_guard = self.lock_writes().await;
-        let tx = self.conn().transaction().await?;
+        let tx = self.begin_write().await?;
         if !files.is_empty() {
             let stmt = tx
                 .prepare("DELETE FROM ambiguous_calls WHERE file_path = ?1")
@@ -769,7 +784,7 @@ impl Database {
             return Ok(());
         }
         let _write_guard = self.lock_writes().await;
-        let tx = self.conn().transaction().await?;
+        let tx = self.begin_write().await?;
         if !refs.is_empty() {
             let stmt = tx
                 .prepare(
@@ -907,13 +922,14 @@ impl Database {
             let encoded = get_string_lossy(&row, 4).unwrap_or_default();
             out.push(AmbiguousCall {
                 from_node_id: get_string_lossy(&row, 0).unwrap_or_default(),
-                reference_name: get_string_lossy(&row, 1).unwrap_or_default(),
+                reference_name: reference_spelling(&row),
                 file_path: get_string_lossy(&row, 2).unwrap_or_default(),
                 line: row.get::<i64>(3).unwrap_or(0) as u32,
                 column: 0,
                 candidate_node_ids: serde_json::from_str(&encoded).unwrap_or_default(),
             });
         }
+        spell_python_references(&mut out);
         Ok(out)
     }
 
@@ -983,13 +999,14 @@ impl Database {
             }
             out.push(AmbiguousCall {
                 from_node_id: get_string_lossy(&row, 0).unwrap_or_default(),
-                reference_name: get_string_lossy(&row, 1).unwrap_or_default(),
+                reference_name: reference_spelling(&row),
                 file_path: get_string_lossy(&row, 2).unwrap_or_default(),
                 line: row.get::<i64>(3).unwrap_or(0) as u32,
                 column: 0,
                 candidate_node_ids,
             });
         }
+        spell_python_references(&mut out);
         Ok(out)
     }
 
@@ -1102,7 +1119,22 @@ impl Database {
     /// Java type and method signatures supply superclass and interface names,
     /// overload parameter lists, and the return type of chained calls. A Java
     /// field stores its whole declaration, initializer included; each row
-    /// keeps only the named declarator's type and private modifier for resolution.
+    /// keeps only the named declarator's type and its private and static
+    /// modifiers for resolution.
+    /// C++ functions and constructors that share a name with a call carrying an
+    /// argument count keep theirs: the resolver reads parameter lists and
+    /// default values.
+    /// A Rust function without `self` gets an empty signature, so that no call on
+    /// a receiver resolves to it.
+    /// A Java `import static` keeps its signature so the resolver can tell it
+    /// from a type import with the same name. A Python import that binds
+    /// another name than the declaration's keeps its statement too.
+    /// A JavaScript or TypeScript class that is assigned (`module.exports = class {}`)
+    /// or extends a base keeps its bounded declaration signature (`extends ...`).
+    /// JS-family `const`, `export`, and `use` nodes keep their signatures so
+    /// `CommonJS` `require` bindings (including comments/whitespace around `=`
+    /// and destructuring), `export default` targets, and barrel re-exports
+    /// resolve identically during `sync` (#135).
     pub async fn get_all_nodes_for_resolution(&self) -> Result<Vec<Node>> {
         let mut rows = self
             .conn()
@@ -1110,7 +1142,10 @@ impl Database {
                 "SELECT id, kind, name, qualified_name, file_path,
                     start_line, end_line, start_column, end_column,
                     NULL AS docstring,
-                    CASE WHEN file_path LIKE '%.gd'
+                    CASE WHEN file_path LIKE '%.py' AND kind = 'use'
+                              AND (signature LIKE 'import %' OR signature LIKE '% as %')
+                         THEN signature
+                         WHEN file_path LIKE '%.gd'
                               AND kind IN ('class', 'inner_class', 'function', 'method', 'field')
                          THEN signature
                          WHEN file_path LIKE '%.cs'
@@ -1128,10 +1163,62 @@ impl Database {
                                            'method', 'abstract_method')
                          THEN signature
                          WHEN file_path LIKE '%.java' AND kind = 'field'
-                         THEN signature END AS signature,
+                         THEN signature
+                         WHEN file_path LIKE '%.java' AND kind = 'use'
+                              AND signature LIKE 'import%static%'
+                         THEN signature
+                         WHEN kind = 'class'
+                              AND (signature LIKE '%=%class%' OR signature LIKE '%extends%')
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
+                         THEN signature
+                         WHEN kind = 'const'
+                              AND (signature LIKE '%require%(%'
+                                   OR (name = '<anonymous>' AND signature LIKE '{%'
+                                       AND visibility = 'pub'))
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
+                         THEN signature
+                         WHEN kind = 'export'
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
+                         THEN signature
+                         WHEN kind = 'use'
+                              AND (signature LIKE 'import%' OR signature LIKE '%require%(%')
+                              AND (file_path LIKE '%.js' OR file_path LIKE '%.jsx'
+                                   OR file_path LIKE '%.mjs' OR file_path LIKE '%.cjs'
+                                   OR file_path LIKE '%.ts' OR file_path LIKE '%.tsx'
+                                   OR file_path LIKE '%.mts' OR file_path LIKE '%.cts'
+                                   OR file_path LIKE '%.vue' OR file_path LIKE '%.svelte'
+                                   OR file_path LIKE '%.astro')
+                         THEN signature
+                         WHEN kind IN ('function', 'method', 'abstract_method', 'constructor',
+                                       'template')
+                              AND name IN (SELECT reference_leaf FROM unresolved_refs
+                                           WHERE reference_name >= ?1 AND reference_name < ?2)
+                         THEN signature
+                         WHEN (file_path LIKE '%.rs' OR file_path LIKE '%.rt')
+                              AND kind IN ('function', 'method')
+                              AND instr(signature, 'self') = 0
+                         THEN '' END AS signature,
                     visibility, is_async, branches, loops, returns, max_nesting, unsafe_blocks, unchecked_calls, assertions, updated_at, attrs_start_line, parent_id, cognitive_complexity, distinct_operators, distinct_operands, total_operators, total_operands
                  FROM nodes",
-                (),
+                params![
+                    crate::extraction::cpp_overloads::EVIDENCE_RANGE_START,
+                    crate::extraction::cpp_overloads::EVIDENCE_RANGE_END
+                ],
             )
             .await
             .map_err(|e| TokenSaveError::Database {
@@ -1234,12 +1321,43 @@ impl Database {
         Ok(out)
     }
 
-    /// Deletes a file's nodes, edges, references, vectors and ambiguity records.
-    pub async fn delete_nodes_by_file(&self, file_path: &str) -> Result<()> {
-        self.delete_file_graph(file_path, false).await
+    /// The stored [`crate::resolution::import_surface`] of a Python file.
+    pub(crate) async fn python_import_surface_by_file(
+        &self,
+        file_path: &str,
+    ) -> Result<Vec<String>> {
+        let mut rows = self
+            .conn()
+            .query(
+                "SELECT signature FROM nodes WHERE file_path = ?1 AND kind IN ('file', 'use')",
+                params![file_path],
+            )
+            .await?;
+        let mut is_indexed = false;
+        let mut imports = Vec::new();
+        while let Some(row) = rows.next().await? {
+            is_indexed = true;
+            imports.extend(row.get::<Option<String>>(0)?);
+        }
+        let imports = imports.iter().map(String::as_str);
+        Ok(crate::resolution::import_surface(is_indexed, imports))
     }
 
-    pub(super) async fn delete_file_graph(&self, file_path: &str, remove_file: bool) -> Result<()> {
+    /// Deletes a file's nodes, edges, references, vectors and ambiguity records.
+    pub async fn delete_nodes_by_file(&self, file_path: &str) -> Result<()> {
+        self.delete_file_graph(file_path, FileRows::Graph).await
+    }
+
+    /// [`Self::delete_nodes_by_file`] without the searchable bodies. The caller
+    /// replaces those of all its files at once with
+    /// [`Self::replace_executable_body_documents`], because each deletion reads
+    /// the whole body index.
+    pub(crate) async fn delete_nodes_except_bodies(&self, file_path: &str) -> Result<()> {
+        self.delete_file_graph(file_path, FileRows::GraphExceptBodies)
+            .await
+    }
+
+    pub(super) async fn delete_file_graph(&self, file_path: &str, rows: FileRows) -> Result<()> {
         debug_assert!(
             !file_path.is_empty(),
             "delete_nodes_by_file called with empty file_path"
@@ -1255,12 +1373,14 @@ impl Database {
         // (#563).
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
-        let tx = self.conn().transaction().await?;
-        tx.execute(
-            "DELETE FROM executable_body_fts WHERE file_path = ?1",
-            params![file_path],
-        )
-        .await?;
+        let tx = self.begin_write().await?;
+        if rows != FileRows::GraphExceptBodies {
+            tx.execute(
+                "DELETE FROM executable_body_fts WHERE file_path = ?1",
+                params![file_path],
+            )
+            .await?;
+        }
         tx.execute(
             "DELETE FROM ambiguous_calls WHERE file_path = ?1",
             params![file_path],
@@ -1320,7 +1440,7 @@ impl Database {
                 operation: "delete_nodes_by_file".to_string(),
             })?;
 
-        if remove_file {
+        if rows == FileRows::All {
             tx.execute("DELETE FROM files WHERE path = ?1", params![file_path])
                 .await?;
         }

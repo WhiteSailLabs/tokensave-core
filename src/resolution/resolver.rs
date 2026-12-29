@@ -2,9 +2,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+mod cpp;
 mod frameworks;
 mod java;
+mod js_classes;
+mod python_imports;
+mod rust_library;
 mod rust_modules;
+
+pub(super) use python_imports::{imports, module_path, Import};
+pub(super) use rust_modules::{import_aliases, path_type};
 
 use super::constants::{
     CONFIDENCE_FLOOR, DIRECTORY_MODULE_STEMS, MAX_SCOPE_OWNER_DEPTH, RELATIVE_PATH_SEGMENTS,
@@ -12,6 +19,10 @@ use super::constants::{
     SELF_TYPE, SWIFT_MAX_INHERITANCE_DEPTH, SWIFT_PACKAGE_MANIFEST, SWIFT_SPM_SOURCES_DIR,
     SWIFT_SPM_TESTS_DIR, SWIFT_STDLIB_METHODS, SWIFT_TYPED,
 };
+use super::rust_crates::RustCrates;
+use crate::extraction::is_vue_option_member;
+use crate::extraction::python_imports::ImportEvidence;
+use crate::extraction::rust_calls::{self, CallForm};
 use crate::extraction::swift_constants::SWIFT_TRAILING_CLOSURE_LABEL;
 use crate::types::{
     AmbiguousCall, Edge, EdgeKind, Node, NodeKind, ResolutionResult, ResolvedBy, ResolvedRef,
@@ -179,6 +190,17 @@ pub fn simple_ref_name(name: &str) -> &str {
     after_path.rsplit('.').next().unwrap_or(after_path)
 }
 
+/// The name of the declaration a reference can bind to. This is
+/// [`simple_ref_name`], except for a C# `new Type<...>(...)`, which binds to
+/// the type or its constructor.
+pub(crate) fn target_ref_name(name: &str) -> &str {
+    let Some(created) = name.strip_prefix("new ") else {
+        return simple_ref_name(name);
+    };
+    let without_arguments = created.split('<').next().unwrap_or(created);
+    simple_ref_name(without_arguments).trim()
+}
+
 fn qualified_name_without_file_prefix(node: &Node) -> &str {
     let mut name = node.qualified_name.as_str();
     while let Some(unqualified) = name
@@ -269,6 +291,9 @@ const SIMPLE_NAME_MATCH: &str = "simple-name-match";
 /// receiver may be a value of any type, so the two fallbacks are not equally
 /// trustworthy.
 const PATH_TAIL_MATCH: &str = "path-tail-match";
+
+/// `resolved_by` tag of the exact name match (strategy 2).
+const EXACT_MATCH: &str = "exact-match";
 
 /// `GDScript` is deliberately absent from [`lang_from_path`]: a `.gd` call into
 /// a godot-cpp method (#269) relies on the cross-language confidence that an
@@ -845,7 +870,13 @@ pub struct ReferenceResolver<'a> {
     /// `Tests/<Target>/` directly below one of these are `SwiftPM` targets.
     swift_package_roots: HashSet<&'a str>,
     java: java::JavaIndex<'a>,
+    python: python_imports::PythonModules<'a>,
+    js_classes: js_classes::JsClasses<'a>,
     rust_imports: rust_modules::RustImports<'a>,
+    cpp_includes: cpp::IncludeIndex<'a>,
+    /// Which Rust crates of the project can use each other. Without it, every
+    /// crate can use every other.
+    rust_crates: RustCrates,
 }
 
 /// References paired with their position in the slice `resolve_all` was given,
@@ -862,11 +893,31 @@ impl<'a> ReferenceResolver<'a> {
         let mut suffix_cache: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         let mut file_nodes: HashMap<&'a str, &'a Node> = HashMap::new();
         let mut java = java::JavaIndex::default();
+        let mut python = python_imports::PythonModules::default();
+        let mut js_classes = js_classes::JsClasses::default();
         let mut rust_imports = rust_modules::RustImports::default();
+        let mut cpp_includes = cpp::IncludeIndex::default();
 
-        for node in all_nodes {
+        // Several lookups take the first of equally good candidates, so index
+        // the nodes in source order. Database order changes when an edited
+        // file's rows are replaced, and the same source would then resolve
+        // differently after a sync than in a fresh index.
+        let mut ordered: Vec<&'a Node> = all_nodes.iter().collect();
+        ordered.sort_by(|a, b| {
+            (&a.file_path, a.start_line, a.start_column, &a.id).cmp(&(
+                &b.file_path,
+                b.start_line,
+                b.start_column,
+                &b.id,
+            ))
+        });
+
+        for &node in &ordered {
             java.insert(node);
+            python.insert(node);
+            js_classes.insert(node);
             rust_imports.insert(node);
+            cpp_includes.insert(node);
             node_id_cache.insert(node.id.as_str(), node);
             if node.kind == NodeKind::File {
                 file_nodes.insert(node.file_path.as_str(), node);
@@ -952,8 +1003,13 @@ impl<'a> ReferenceResolver<'a> {
         // in-scope qualifier (alias, or the package identifier derived from the
         // import path — handling `/vN` versioned paths) -> the full import path.
         let mut go_import_qualifiers: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for node in all_nodes {
+        for &node in &ordered {
             if node.kind != NodeKind::Use || lang_from_path(&node.file_path) != "go" {
+                continue;
+            }
+            // The extractor marks blank (`_`) and dot (`.`) imports public.
+            // They bind no qualifier.
+            if node.visibility == Visibility::Pub {
                 continue;
             }
             // A Go Use node `name` is `<path>` or `<path> as <alias>`.
@@ -965,14 +1021,10 @@ impl<'a> ReferenceResolver<'a> {
             let Some(qualifier) = crate::go_import::import_identifier(&node.name) else {
                 continue;
             };
-            // Blank (`_`) / dot (`.`) imports derive no usable qualifier — skip.
-            if qualifier == "_" || qualifier == "." {
-                continue;
-            }
-            go_import_qualifiers
+            let qualifiers = go_import_qualifiers
                 .entry(node.file_path.clone())
-                .or_default()
-                .insert(qualifier, path.to_string());
+                .or_default();
+            qualifiers.insert(qualifier, path.to_string());
         }
 
         Self {
@@ -987,8 +1039,18 @@ impl<'a> ReferenceResolver<'a> {
             swift_package_roots: swift_package_roots(&file_nodes),
             file_nodes,
             java,
+            python,
+            js_classes,
             rust_imports,
+            cpp_includes,
+            rust_crates: RustCrates::default(),
         }
+    }
+
+    /// Limits Rust references to the crates that the caller's crate can use.
+    pub(crate) fn with_rust_crates(mut self, rust_crates: RustCrates) -> Self {
+        self.rust_crates = rust_crates;
+        self
     }
 
     /// Attempts to resolve a single unresolved reference.
@@ -1002,14 +1064,42 @@ impl<'a> ReferenceResolver<'a> {
     ///
     /// Returns `None` if no strategy can resolve the reference.
     pub fn resolve_one(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
+        // Checked on the result: leaving such candidates out would make another
+        // one with the same name look like the only choice.
+        self.resolve_by_form(uref).filter(|resolved| {
+            self.node_id_cache
+                .get(resolved.target_node_id.as_str())
+                .is_none_or(|target| !rust_modules::lacks_receiver(uref, target))
+        })
+    }
+
+    fn resolve_by_form(&self, uref: &UnresolvedRef) -> Option<ResolvedRef> {
         if let frameworks::Dispatch::Handled(result) = frameworks::resolve(self, uref) {
             return result;
+        }
+        if let Some(evidence) = ImportEvidence::decode(&uref.reference_name) {
+            return self.resolve_python_import(uref, evidence);
+        }
+        if let Some(class) = js_classes::module_class(uref) {
+            return self.resolve_js_module_class(uref, class);
         }
         if uref.reference_kind == EdgeKind::Uses
             && lang_from_path(&uref.file_path) == "java"
             && crate::extraction::java_calls::is_method_reference(&uref.reference_name)
         {
             return self.resolve_java_method_reference(uref);
+        }
+        match rust_calls::decode(&uref.reference_name) {
+            Some(CallForm::Macro(_)) => return self.resolve_rust_macro(uref),
+            Some(CallForm::Method(name)) => return self.resolve_rust_method(uref, name),
+            None => {}
+        }
+        if uref.reference_kind == EdgeKind::Calls && lang_from_path(&uref.file_path) == "rust" {
+            if let Some(name) = rust_calls::self_method(&uref.reference_name) {
+                return self
+                    .resolve_rust_own_trait(uref, name)
+                    .or_else(|| self.resolve_rust_method(uref, name));
+            }
         }
         // Skip `Uses` edges whose reference name is a stdlib, external crate,
         // or wildcard import path. These create false cross-file edges when
@@ -1167,6 +1257,33 @@ impl<'a> ReferenceResolver<'a> {
                 .or_else(|| self.resolve_java_call_on_jvm_type(uref));
         }
 
+        if let Some((arguments, spelling)) = cpp::decode_call(&uref.reference_name) {
+            return self.resolve_cpp_overload(uref, arguments, spelling);
+        }
+        if uref.reference_kind == EdgeKind::Calls
+            && uref.reference_name.contains("::")
+            && cpp::is_cpp_family(&uref.file_path)
+        {
+            if let Some(resolved) = self.resolve_cpp_qualified_call(uref) {
+                return Some(resolved);
+            }
+        }
+
+        // Anonymous JavaScript/TypeScript class expressions share the placeholder
+        // name `<anonymous>`, so `<anonymous>::<method>` must never resolve via
+        // `suffix_cache` across files or sibling anonymous classes (#135).
+        if uref.reference_kind == EdgeKind::Calls
+            && super::js_specifier::is_js_family_importer(&uref.file_path)
+            && (uref.reference_name.starts_with("<anonymous>::")
+                || uref.reference_name.contains("::<anonymous>::"))
+        {
+            let method = uref
+                .reference_name
+                .rsplit_once("::")
+                .map_or("", |(_, method)| method);
+            return self.resolve_js_anonymous_this_call(uref, method);
+        }
+
         // Strategy 1: qualified name match (`::`-separated paths, e.g. Rust's
         // `Type::method`, `Self::method`, C++ `Class::method`, PHP `A::b`).
         if uref.reference_name.contains("::") {
@@ -1178,6 +1295,9 @@ impl<'a> ReferenceResolver<'a> {
                 .reference_name
                 .rsplit_once("::")
                 .unwrap_or(("", &uref.reference_name));
+            if rust_library::is_library_path(uref) {
+                return self.resolve_library_path(uref);
+            }
             if self.is_unresolvable_path(uref, qualifier) {
                 return None;
             }
@@ -1231,6 +1351,23 @@ impl<'a> ReferenceResolver<'a> {
             {
                 let bare_method = split_swift_call_selector(simple_name).0;
                 return self.try_swift_dotted_match(uref, bare_method);
+            }
+            // `this.<method>()` inside a JS/TS anonymous class expression must
+            // only resolve to a method on that exact enclosing class node,
+            // never to a sibling anonymous class or another file (#135).
+            if simple_name != uref.reference_name
+                && uref.reference_kind == EdgeKind::Calls
+                && super::js_specifier::is_js_family_importer(&uref.file_path)
+            {
+                if let Some(method) = uref
+                    .reference_name
+                    .strip_prefix("this.")
+                    .filter(|method| !method.contains('.'))
+                {
+                    if self.is_in_js_anonymous_class(&uref.from_node_id) {
+                        return self.resolve_js_anonymous_this_call(uref, method);
+                    }
+                }
             }
             if simple_name != uref.reference_name {
                 if let Some(resolved) = self.try_exact_name_match_scoped(
@@ -1491,6 +1628,9 @@ impl<'a> ReferenceResolver<'a> {
                     || self.is_known_name(simple_ref_name(&uref.reference_name))
                     || self.is_relative_import(uref)
                     || self.is_csharp_new_candidate(uref)
+                    // A package can export a declaration under another name.
+                    || ImportEvidence::decode(&uref.reference_name).is_some()
+                    || js_classes::module_class(uref).is_some()
             });
 
         let results: Vec<_> = candidates
@@ -2725,6 +2865,10 @@ impl<'a> ReferenceResolver<'a> {
     /// associated type named by a bare type.
     fn is_candidate(&self, uref: &UnresolvedRef, node: &Node) -> bool {
         kind_compatible(uref, &node.kind)
+            // Vue extraction binds component methods by receiver. A name match
+            // alone could rebind another receiver to one or treat a watcher as
+            // an instance method.
+            && (uref.reference_kind != EdgeKind::Calls || !is_vue_option_member(node))
             && (uref.reference_kind != EdgeKind::Reopens
                 || (node.id != uref.from_node_id
                     && !qualified_name_without_file_prefix(node)
@@ -2734,6 +2878,7 @@ impl<'a> ReferenceResolver<'a> {
             && !is_foreign_private_swift(uref, node)
             && !self.is_foreign_private_csharp_call(uref, node)
             && self.swift_target_visible(&uref.file_path, &node.file_path)
+            && self.is_nameable_from_rust(uref, node)
     }
 
     /// Whether binding `uref` to `node` would make a call on another value
@@ -2913,7 +3058,7 @@ impl<'a> ReferenceResolver<'a> {
                 original: uref.clone(),
                 target_node_id: candidates[0].id.clone(),
                 confidence,
-                resolved_by: "exact-match".to_string(),
+                resolved_by: EXACT_MATCH.to_string(),
             });
         }
 
@@ -2983,6 +3128,7 @@ impl<'a> ReferenceResolver<'a> {
                 kind_filtered = in_scope;
             }
         }
+        kind_filtered = self.narrow_to_rust_type(uref, kind_filtered);
         kind_filtered = self.narrow_rust_functions(uref, kind_filtered);
         if kind_filtered.is_empty() {
             return None;
@@ -3099,18 +3245,9 @@ impl<'a> ReferenceResolver<'a> {
     /// `Self::Error` and `V::Value` are associated types: their last segment
     /// is no evidence for a project type named `Error` or `Value`, and binding
     /// them that way was a recurring SCIP contradiction (#1109). The same goes
-    /// for a qualified projection (`<V as Visitor>::Value`), a type parameter
-    /// (an upper-case qualifier that names nothing in the graph), and a
-    /// standard-library path (`std::io::Error`, Rust only).
+    /// for a qualified projection (`<V as Visitor>::Value`) and a type parameter
+    /// (an upper-case qualifier that names nothing in the graph).
     fn is_unresolvable_path(&self, uref: &UnresolvedRef, qualifier: &str) -> bool {
-        if lang_from_path(&uref.file_path) == "rust"
-            && qualifier
-                .split("::")
-                .next()
-                .is_some_and(|root| RUST_EXTERNAL_ROOTS.contains(&root))
-        {
-            return true;
-        }
         if !matches!(uref.reference_kind, EdgeKind::TypeOf | EdgeKind::Returns) {
             return false;
         }
@@ -3272,11 +3409,18 @@ impl<'a> ReferenceResolver<'a> {
         {
             return None;
         }
+        if let Some(evidence) = ImportEvidence::decode(&uref.reference_name) {
+            return self.explain_python_import(uref, evidence);
+        }
         if !matches!(
             uref.reference_kind,
             EdgeKind::Calls | EdgeKind::DeferredCalls
         ) || self.is_java_extractor_bound_call(uref)
             || (is_java_method_call(uref) && !has_unknown_java_receiver(uref))
+            || matches!(
+                rust_calls::decode(&uref.reference_name),
+                Some(CallForm::Macro(_))
+            )
         {
             return None;
         }
@@ -3284,6 +3428,9 @@ impl<'a> ReferenceResolver<'a> {
         // receiver-qualified sibling at the same site explains any tie (#597).
         if has_typed_receiver_refs(&uref.file_path) && uref.reference_name.contains("::") {
             return None;
+        }
+        if let Some((arguments, spelling)) = cpp::decode_call(&uref.reference_name) {
+            return self.explain_cpp_tie(uref, arguments, spelling);
         }
         let simple_name = simple_ref_name(&uref.reference_name);
         let raw = self.name_cache.get(simple_name)?;
@@ -3294,10 +3441,13 @@ impl<'a> ReferenceResolver<'a> {
             .iter()
             .copied()
             .filter(|n| kind_compatible(uref, &n.kind))
+            .filter(|n| self.is_nameable_from_rust(uref, n))
+            .filter(|n| !rust_modules::lacks_receiver(uref, n))
             .filter(|n| {
                 !template_bare || n.file_path == uref.file_path || is_ruby_template_helper(n)
             })
             .collect();
+        let candidates = self.narrow_to_rust_type(uref, candidates);
 
         let winners = Self::find_best_matches(uref, &candidates, &self.import_index);
         if winners.len() < 2 {
@@ -3885,6 +4035,9 @@ enum ReceiverShape {
 }
 
 fn receiver_shape(uref: &UnresolvedRef) -> ReceiverShape {
+    if let Some(CallForm::Method(_)) = rust_calls::decode(&uref.reference_name) {
+        return ReceiverShape::MaybeForeign;
+    }
     if uref.reference_kind != EdgeKind::Calls || uref.reference_name.contains("::") {
         return ReceiverShape::NoReceiver;
     }
@@ -4008,7 +4161,7 @@ fn resolve_from_filtered<'a>(
     resolve_from_filtered_named(
         uref,
         kind_filtered,
-        "exact-match",
+        EXACT_MATCH,
         import_index,
         Reachability::Unrestricted,
         node_by_id,

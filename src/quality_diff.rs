@@ -123,6 +123,7 @@ impl QualityReport {
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
+        .stdin(Stdio::null())
         .arg("-C")
         .arg(root)
         .args(args)

@@ -1,9 +1,13 @@
 //! Edge queries and graph-edge lookups.
 use super::*;
+use crate::db::migrations::{DROP_TRAIT_DISPATCH_TRIGGERS_SQL, TRAIT_DISPATCH_TRIGGERS_SQL};
+use crate::extraction::python_imports::ImportEvidence;
 use crate::profile::{DbOp, ResolvePhase};
+use crate::resolution::js_specifier::ModuleClass;
 
 /// Deletes resolver-written edges for the JSON array of
-/// [source, line, kind, simple target name] keys. Probe
+/// [source, line, kind, simple target name] keys, where a null name stands for
+/// every target. Probe
 /// idx_edges_source_kind_line first, then check each candidate's target name
 /// through the node primary key. This bounds the lookup to the call site
 /// even for popular names and high fan-out callers. Unary + keeps the
@@ -17,12 +21,44 @@ const RESOLVED_EDGES_FOR_KEYS: &str = "id IN (
      AND e.line = json_extract(k.value, '$[1]')
     CROSS JOIN nodes AS n
       ON n.id = e.target
-     AND +n.name = json_extract(k.value, '$[3]')
+     AND (json_extract(k.value, '$[3]') IS NULL OR +n.name = json_extract(k.value, '$[3]'))
     WHERE e.resolved_by IS NOT NULL
 )";
 
 fn delete_resolved_edges_for_keys_sql() -> String {
     format!("DELETE FROM edges WHERE also_direct = 0 AND {RESOLVED_EDGES_FOR_KEYS}")
+}
+
+/// `SQLite`'s default limit for one bound value.
+const SQLITE_MAX_VALUE_BYTES: usize = 1_000_000_000;
+
+/// Key text bound in one statement. `SQLite` refuses values over 1 GB, and JSON
+/// escaping can make a string six times longer.
+const SITE_KEY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// A call site as an invalidation key: (caller id, line, edge kind, callee).
+type SiteKey<'a> = (&'a str, u32, &'a str, &'a str);
+
+/// Splits `keys` into runs of at most `max_bytes` of text, or of one key when
+/// that key alone is longer.
+fn site_key_batches<'k, 's>(
+    mut keys: &'k [SiteKey<'s>],
+    max_bytes: usize,
+) -> impl Iterator<Item = &'k [SiteKey<'s>]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0usize;
+        let fitting = keys
+            .iter()
+            .take_while(|(source, _, kind, name)| {
+                // The rest covers the line number and the JSON punctuation.
+                bytes = bytes.saturating_add(source.len() + kind.len() + name.len() + 24);
+                bytes <= max_bytes
+            })
+            .count();
+        let (batch, rest) = keys.split_at(fitting.max(1).min(keys.len()));
+        keys = rest;
+        (!batch.is_empty()).then_some(batch)
+    })
 }
 
 /// Remove the resolver's provenance while keeping the direct edge in place.
@@ -47,17 +83,25 @@ async fn clear_overlapping_resolution(
 /// The distinct invalidation keys of `refs`, sorted: (caller, line, edge
 /// kind, simple target name). References that differ only in column or in
 /// the qualifier of their name share a key, as their edges are matched by
-/// the same DELETE.
-fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, &str)> {
+/// the same DELETE. An `extends` reference has a second key, because its edge
+/// is stored as `implements` when the target is a C# or Swift interface. A
+/// Python reference through an import and a JavaScript base class from another
+/// module have no target name, because a module can export a declaration under
+/// another one. This clears the whole site, whose other references an
+/// incremental pass resolves again as well.
+fn invalidation_keys(refs: &[UnresolvedRef]) -> Vec<(&str, u32, &'static str, Option<&str>)> {
     let mut keys: Vec<_> = refs
         .iter()
-        .map(|r| {
-            (
-                r.from_node_id.as_str(),
-                r.line,
-                r.reference_kind.as_str(),
-                crate::resolution::simple_ref_name(&r.reference_name),
-            )
+        .flat_map(|r| {
+            let is_imported = ImportEvidence::decode(&r.reference_name).is_some()
+                || ModuleClass::from_reference(&r.reference_name).is_some();
+            let target =
+                (!is_imported).then(|| crate::resolution::target_ref_name(&r.reference_name));
+            let stored_as =
+                (r.reference_kind == EdgeKind::Extends).then_some(EdgeKind::Implements.as_str());
+            std::iter::once(r.reference_kind.as_str())
+                .chain(stored_as)
+                .map(move |kind| (r.from_node_id.as_str(), r.line, kind, target))
         })
         .collect();
     keys.sort_unstable();
@@ -119,6 +163,24 @@ fn non_code_extension_exclusion_sql() -> String {
 // Edge operations
 // ---------------------------------------------------------------------------
 
+/// Fills the reverse-dispatch caller map from the edges.
+const REBUILD_TRAIT_DISPATCH_CALLERS: &str = "DELETE FROM trait_dispatch_callers;
+    INSERT OR IGNORE INTO trait_dispatch_callers
+        (concrete_method_id, trait_method_id, caller_id, line)
+    SELECT concrete.id, trait_method.id, call.source, COALESCE(call.line, -1)
+      FROM edges dispatch
+      JOIN nodes trait_method
+        ON trait_method.parent_id = dispatch.target
+       AND trait_method.kind IN ('method', 'function')
+      JOIN nodes concrete
+        ON concrete.parent_id = dispatch.source
+       AND concrete.name = trait_method.name
+       AND concrete.kind IN ('method', 'function')
+      JOIN edges call
+        ON call.target = trait_method.id
+       AND call.kind = 'calls'
+     WHERE dispatch.kind = 'implements';";
+
 impl Database {
     /// Rebuilds every `reopens` edge: Ruby reopenings and C# `partial`
     /// types. Kept under its old name for existing callers.
@@ -141,8 +203,8 @@ impl Database {
     pub async fn rebuild_reopenings(&self) -> Result<()> {
         let _write_guard = self.lock_writes().await;
         let tx_span = super::super::profiled::transaction_span();
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin Ruby reopening rebuild: {e}"),
@@ -323,17 +385,17 @@ impl Database {
         .await;
 
         match result {
-            Ok(()) => self
-                .conn()
-                .execute("COMMIT", ())
-                .await
-                .map(|_| tx_span.finish())
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to commit Ruby reopening rebuild: {e}"),
-                    operation: "rebuild_ruby_reopenings".to_string(),
-                }),
+            Ok(()) => {
+                tx.commit()
+                    .await
+                    .map(|()| tx_span.finish())
+                    .map_err(|e| TokenSaveError::Database {
+                        message: format!("failed to commit Ruby reopening rebuild: {e}"),
+                        operation: "rebuild_ruby_reopenings".to_string(),
+                    })
+            }
             Err(e) => {
-                let _ = self.conn().execute("ROLLBACK", ()).await;
+                let _ = tx.rollback().await;
                 Err(TokenSaveError::Database {
                     message: format!("failed to rebuild Ruby reopenings: {e}"),
                     operation: "rebuild_ruby_reopenings".to_string(),
@@ -405,8 +467,8 @@ impl Database {
             return Ok(());
         }
 
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin: {e}"),
@@ -466,13 +528,10 @@ impl Database {
             stmt.reset();
         }
 
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to commit: {e}"),
-                operation: "insert_edges".to_string(),
-            })?;
+        tx.commit().await.map_err(|e| TokenSaveError::Database {
+            message: format!("failed to commit: {e}"),
+            operation: "insert_edges".to_string(),
+        })?;
         self.refresh_trait_dispatch_callers().await?;
         Ok(())
     }
@@ -592,30 +651,27 @@ impl Database {
     /// only two indexed probes.
     pub async fn rebuild_trait_dispatch_callers(&self) -> Result<()> {
         self.conn()
-            .execute_batch(
-                "DELETE FROM trait_dispatch_callers;
-                 INSERT OR IGNORE INTO trait_dispatch_callers
-                     (concrete_method_id, trait_method_id, caller_id, line)
-                 SELECT concrete.id, trait_method.id, call.source, COALESCE(call.line, -1)
-                   FROM edges dispatch
-                   JOIN nodes trait_method
-                     ON trait_method.parent_id = dispatch.target
-                    AND trait_method.kind IN ('method', 'function')
-                   JOIN nodes concrete
-                     ON concrete.parent_id = dispatch.source
-                    AND concrete.name = trait_method.name
-                    AND concrete.kind IN ('method', 'function')
-                   JOIN edges call
-                     ON call.target = trait_method.id
-                    AND call.kind = 'calls'
-                  WHERE dispatch.kind = 'implements';",
-            )
+            .execute_batch(REBUILD_TRAIT_DISPATCH_CALLERS)
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to rebuild reverse trait dispatch callers: {e}"),
                 operation: "rebuild_trait_dispatch_callers".to_string(),
             })?;
         self.refresh_trait_dispatch_callers().await?;
+        Ok(())
+    }
+
+    /// Empties the reverse-dispatch caller map before many edges are deleted: a
+    /// trigger reads the whole table for every deleted call.
+    ///
+    /// The caller has to finish with [`Self::rebuild_trait_dispatch_callers`]. A
+    /// sync that is interrupted before leaves the resolution pending, and the
+    /// next one rebuilds the map.
+    pub(crate) async fn clear_trait_dispatch_callers(&self) -> Result<()> {
+        let _write_guard = self.lock_writes().await;
+        self.conn()
+            .execute("DELETE FROM trait_dispatch_callers", ())
+            .await?;
         Ok(())
     }
 
@@ -2261,6 +2317,10 @@ impl Database {
             .map(ResolvedBy::code)
             .collect();
         let owned_codes = serde_json::to_string(&owned_codes)?;
+        // For a row that comes or goes, the triggers can read all calls or the
+        // whole caller map. The map is filled again before the commit, and a
+        // rollback restores the triggers.
+        tx.execute_batch(DROP_TRAIT_DISPATCH_TRIGGERS_SQL).await?;
         let scope = "resolved_by IN (SELECT value FROM json_each(?1))";
         clear_overlapping_resolution(&tx, scope, params![owned_codes.as_str()]).await?;
         let deleted = tx
@@ -2288,6 +2348,8 @@ impl Database {
         let inserted = Self::insert_resolution_edges(&tx, &variant_edges).await?;
         variants.add_rows(0, inserted);
         variants.finish();
+        tx.execute_batch(REBUILD_TRAIT_DISPATCH_CALLERS).await?;
+        tx.execute_batch(TRAIT_DISPATCH_TRIGGERS_SQL).await?;
 
         let mut ambiguities = crate::profile::span(ResolvePhase::AmbiguityWrite);
         tx.execute("DELETE FROM ambiguous_calls", ()).await?;
@@ -2483,6 +2545,11 @@ impl Database {
     /// Deletes the `calls` edges that call sites may have produced, each site
     /// given as (caller id, line, callee bare name), so a re-resolution of
     /// every reference at those sites can write them afresh (#597).
+    /// Duplicate sites are ignored and direct edges retain their ownership.
+    ///
+    /// Commits in a transaction of its own on a separate connection, so it
+    /// needs a graph stored in a file and must not be awaited while the caller
+    /// holds a write transaction on [`Self::conn`].
     pub async fn delete_call_edges_at_sites(&self, sites: &[(String, u32, String)]) -> Result<()> {
         self.delete_call_edges_at_sites_counted(sites)
             .await
@@ -2498,31 +2565,42 @@ impl Database {
         if sites.is_empty() {
             return Ok(0);
         }
-        let _write_guard = self.lock_writes().await;
-        let scope = "kind = 'calls' AND source = ?1 AND line = ?2 AND resolved_by IS NOT NULL
-                     AND target IN (SELECT id FROM nodes WHERE name = ?3)";
-        let delete = format!("DELETE FROM edges WHERE also_direct = 0 AND {scope}");
-        let mut deleted = 0u64;
-        for (source, line, name) in sites {
-            clear_overlapping_resolution(
-                self.conn(),
-                scope,
-                params![source.as_str(), i64::from(*line), name.as_str()],
-            )
-            .await?;
-            let changed = self
-                .conn()
-                .execute(
-                    &delete,
-                    params![source.as_str(), i64::from(*line), name.as_str()],
+        let mut keys: Vec<SiteKey<'_>> = sites
+            .iter()
+            .map(|(source, line, name)| {
+                (
+                    source.as_str(),
+                    *line,
+                    EdgeKind::Calls.as_str(),
+                    name.as_str(),
                 )
-                .await
-                .map_err(|e| TokenSaveError::Database {
-                    message: format!("failed to delete call edges at a site: {e}"),
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        let _write_guard = self.lock_writes().await;
+        let conn = self.isolated_writer().await?;
+        let tx = conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        let delete = delete_resolved_edges_for_keys_sql();
+        let mut deleted = 0u64;
+        for batch in site_key_batches(&keys, SITE_KEY_BATCH_BYTES) {
+            let json = serde_json::to_string(batch)?;
+            // Only a single huge name can still exceed the limit. The binding
+            // would become NULL and match nothing, so fail instead.
+            if json.len() > SQLITE_MAX_VALUE_BYTES {
+                return Err(TokenSaveError::Database {
+                    message: "a call site name is too long to invalidate".to_string(),
                     operation: "delete_call_edges_at_sites".to_string(),
-                })?;
-            deleted = deleted.saturating_add(changed);
+                });
+            }
+            clear_overlapping_resolution(&tx, RESOLVED_EDGES_FOR_KEYS, params![json.as_str()])
+                .await?;
+            deleted = deleted.saturating_add(tx.execute(&delete, params![json]).await?);
         }
+        tx.commit().await?;
         Ok(deleted)
     }
 }
@@ -2641,6 +2719,24 @@ mod invalidation_tests {
         (dir, db)
     }
 
+    /// The definitions of the triggers that maintain the reverse-dispatch map.
+    async fn trait_dispatch_triggers(db: &Database) -> Vec<String> {
+        let mut rows = db
+            .conn()
+            .query(
+                "SELECT sql FROM sqlite_master
+                  WHERE type = 'trigger' AND name LIKE 'trait_dispatch_%' ORDER BY name",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            found.push(row.get(0).unwrap());
+        }
+        found
+    }
+
     #[tokio::test]
     async fn full_replacement_rolls_back_edges_and_ambiguities_on_write_failure() {
         let (_dir, db) = fixture().await;
@@ -2679,6 +2775,8 @@ mod invalidation_tests {
             .unwrap();
 
         let previous = edges(&db).await;
+        let dispatch_triggers = trait_dispatch_triggers(&db).await;
+        assert_eq!(dispatch_triggers.len(), 4);
         let replacements = [Edge {
             source: "c".into(),
             target: "run2".into(),
@@ -2700,6 +2798,7 @@ mod invalidation_tests {
             .unwrap_err();
         assert!(error.to_string().contains("test write failure"), "{error}");
         assert_eq!(edges(&db).await, previous);
+        assert_eq!(trait_dispatch_triggers(&db).await, dispatch_triggers);
         assert_eq!(
             db.get_ambiguous_calls(None, 10).await.unwrap()[0].reference_name,
             "old"
@@ -2720,6 +2819,7 @@ mod invalidation_tests {
                 row("d", "stop", "calls", 2),
             ]
         );
+        assert_eq!(trait_dispatch_triggers(&db).await, dispatch_triggers);
         let saved = db.get_ambiguous_calls(None, 10).await.unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].reference_name, "new");
@@ -2776,9 +2876,9 @@ mod invalidation_tests {
         assert_eq!(
             keys,
             vec![
-                ("c", 3, "calls", "run"),
-                ("c", 3, "calls", "stop"),
-                ("c", 3, "uses", "run")
+                ("c", 3, "calls", Some("run")),
+                ("c", 3, "calls", Some("stop")),
+                ("c", 3, "uses", Some("run"))
             ]
         );
     }
@@ -2872,6 +2972,130 @@ mod invalidation_tests {
         .await
         .unwrap();
         assert_eq!(edges(&db).await, before);
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_clear_only_matching_resolver_ownership() {
+        let (_dir, db) = fixture().await;
+        db.conn()
+            .execute("UPDATE edges SET also_direct = 1 WHERE target = 'run2'", ())
+            .await
+            .unwrap();
+        let mut expected = edges(&db).await;
+        expected.retain(|edge| *edge != row("c", "run1", "calls", 3));
+        let site = ("c".into(), 3, "run".into());
+        let sites = [site.clone(), ("c".into(), 3, "missing".into()), site];
+
+        assert_eq!(
+            db.delete_call_edges_at_sites_counted(&sites).await.unwrap(),
+            1
+        );
+        assert_eq!(edges(&db).await, expected);
+        let mut rows = db
+            .conn()
+            .query(
+                "SELECT resolved_by, also_direct FROM edges WHERE target = 'run2'",
+                (),
+            )
+            .await
+            .unwrap();
+        let overlap = rows.next().await.unwrap().unwrap();
+        assert_eq!(overlap.get::<Option<i64>>(0).unwrap(), None);
+        assert_eq!(overlap.get::<i64>(1).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_restore_direct_ownership_if_delete_fails() {
+        let (_dir, db) = fixture().await;
+        db.conn()
+            .execute("UPDATE edges SET also_direct = 1 WHERE target = 'run2'", ())
+            .await
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_stale_call_delete BEFORE DELETE ON edges
+                 BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
+            )
+            .await
+            .unwrap();
+        let before = edges(&db).await;
+        let sites = [("c".into(), 3, "run".into())];
+        assert!(db.delete_call_edges_at_sites(&sites).await.is_err());
+        assert_eq!(edges(&db).await, before);
+        let mut rows = db
+            .conn()
+            .query(
+                "SELECT resolved_by, also_direct FROM edges WHERE target = 'run2'",
+                (),
+            )
+            .await
+            .unwrap();
+        let overlap = rows.next().await.unwrap().unwrap();
+        assert_eq!(
+            overlap.get::<i64>(0).unwrap(),
+            ResolvedBy::ExactMatch.code()
+        );
+        assert_eq!(overlap.get::<i64>(1).unwrap(), 1);
+        drop(rows);
+
+        db.conn()
+            .execute("DROP TRIGGER reject_stale_call_delete", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.delete_call_edges_at_sites_counted(&sites).await.unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_respect_query_only() {
+        let (_dir, db) = fixture().await;
+        let before = edges(&db).await;
+        let sites = [("c".into(), 3, "run".into())];
+        db.conn()
+            .execute_batch("PRAGMA query_only = ON;")
+            .await
+            .unwrap();
+        assert!(db.delete_call_edges_at_sites(&sites).await.is_err());
+        assert_eq!(edges(&db).await, before);
+
+        db.conn()
+            .execute_batch("PRAGMA query_only = OFF;")
+            .await
+            .unwrap();
+        db.delete_call_edges_at_sites(&sites).await.unwrap();
+        assert_ne!(edges(&db).await, before);
+    }
+
+    #[test]
+    fn site_key_batches_are_bounded_and_complete() {
+        let long = "x".repeat(200);
+        let keys: Vec<SiteKey<'_>> = vec![
+            ("a", 1, "calls", "f"),
+            ("a", 2, "calls", "f"),
+            ("a", 3, "calls", &long),
+            ("b", 1, "calls", "f"),
+        ];
+        let batches: Vec<_> = site_key_batches(&keys, 70).collect();
+        let sizes: Vec<_> = batches.iter().map(|batch| batch.len()).collect();
+        assert_eq!(sizes, [2, 1, 1]);
+        assert_eq!(batches.concat(), keys);
+        assert_eq!(site_key_batches(&[], 70).count(), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_call_sites_are_deleted_across_batches() {
+        let (_dir, db) = fixture().await;
+        // The matching site sorts last, behind more than one batch of others.
+        let filler = "x".repeat(SITE_KEY_BATCH_BYTES / 4);
+        let mut sites: Vec<_> = (0..6)
+            .map(|line| ("a".into(), line, filler.clone()))
+            .collect();
+        sites.push(("c".into(), 3, "run".into()));
+        assert!(db.delete_call_edges_at_sites_counted(&sites).await.unwrap() > 0);
+        let left = edges(&db).await;
+        assert!(!left.contains(&row("c", "run1", "calls", 3)));
     }
 
     #[tokio::test]

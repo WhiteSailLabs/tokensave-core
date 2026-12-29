@@ -18,9 +18,10 @@ mod fingerprints;
 mod metadata;
 mod nodes;
 mod routes;
+use nodes::FileRows;
 pub use nodes::NodeFilter;
 mod search;
-pub(crate) use search::to_fts_match_query;
+pub(crate) use search::{to_fts_match_query, CalleeName};
 mod stats;
 mod unresolved;
 
@@ -133,6 +134,19 @@ pub(crate) fn get_string_lossy(
     }
 }
 
+/// The source spelling of the reference name in the second column of a query,
+/// without the argument count of a C++ call or the form of a Rust call.
+fn reference_spelling(row: &libsql::Row) -> String {
+    let raw = get_string_lossy(row, 1).unwrap_or_default();
+    let spelling = crate::extraction::cpp_overloads::spelling(&raw);
+    let spelling = crate::extraction::rust_calls::spelling(spelling);
+    if spelling.len() == raw.len() {
+        raw
+    } else {
+        spelling.to_string()
+    }
+}
+
 /// Like `get_string_lossy` but for nullable columns.
 pub(crate) fn get_opt_string_lossy(
     row: &libsql::Row,
@@ -191,6 +205,28 @@ pub(crate) fn row_to_file(row: &libsql::Row) -> std::result::Result<FileRecord, 
 /// Expected column order: `from_node_id(0)`, `reference_name(1)`,
 /// `reference_kind(2)`, line(3), col(4), `file_path(5)`.
 pub(crate) fn row_to_unresolved_ref(
+    row: &libsql::Row,
+) -> std::result::Result<UnresolvedRef, libsql::Error> {
+    let mut reference = row_to_raw_unresolved_ref(row)?;
+    remove_call_evidence(&mut reference);
+    Ok(reference)
+}
+
+/// Replaces a name with its spelling in the source, without what only the
+/// resolver reads: the argument count of a C++ call, the import behind a Python
+/// reference or the form of a Rust call.
+fn remove_call_evidence(reference: &mut UnresolvedRef) {
+    let spelling = crate::extraction::cpp_overloads::spelling(&reference.reference_name);
+    let spelling = crate::extraction::python_imports::spelling(spelling);
+    let spelling = crate::extraction::rust_calls::spelling(spelling);
+    if spelling.len() != reference.reference_name.len() {
+        reference.reference_name = spelling.to_string();
+    }
+}
+
+/// Converts a row to an [`UnresolvedRef`] with the stored name, which may carry
+/// evidence (see [`remove_call_evidence`]).
+fn row_to_raw_unresolved_ref(
     row: &libsql::Row,
 ) -> std::result::Result<UnresolvedRef, libsql::Error> {
     let kind_str = row.get::<String>(2)?;

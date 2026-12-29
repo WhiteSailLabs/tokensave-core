@@ -59,7 +59,7 @@ async fn main() -> tokensave_core::errors::Result<()> {
 | Item | Purpose |
 |---|---|
 | `tokensave::TokenSave::{init, init_with_cpu_usage, open, open_read_only}` | Create or open the engine for one project (runs the DB compatibility preflight and migrations). |
-| `TokenSave::{index_all, index_all_with_progress, sync}` | Full and incremental indexing. Writers serialize on a cross-process sync lock. |
+| `TokenSave::{index_all, index_all_with_progress, sync}` | Full and incremental indexing. Writers serialize on a cross-process sync lock. `IndexResult::partly_indexed` and `SyncResult::partly_indexed` list, as `(path, reason)`, the files read in this run that miss a declaration the parser could not read. They are not stored: a sync does not repeat unchanged files. The debug log has one warning per run with their number. |
 | `TokenSave::tracked_file_skip_report` | Read-only coverage diagnostics for existing Git-tracked files missing from the current checkout's index. |
 | `TokenSave::{search, get_node, get_callers, get_callees, get_impact_radius, get_stats, build_context, build_module_import_graph}` | Queries. All take `&self`; share one handle across concurrent requests. |
 | `tokensave::{try_acquire_sync_lock, acquire_branch_operation_lock, sync_in_progress}` | Coordination with other processes. |
@@ -96,6 +96,12 @@ The final page clears the token and replaces the incremental cursor. If a
 provider or database call fails, retry from the stored checkpoint. If another
 caller commits first, the archive returns `StaleCheckpoint` and the next call
 fetches using the current checkpoint.
+
+When applying pages directly, pair `archive.checkpoint(&source).await?` with
+`archive.apply(&source, &checkpoint, &page).await?` for the same provider and
+project. A checkpoint from a different source returns `TokenSaveError::Config`
+without writing the page. Check the source mapping before fetching a new page.
+Retrying the original page with a fresh checkpoint could import the wrong data.
 
 Adapters report confirmed deletions in `deleted_ids`. An issue omitted from a
 page remains in the archive. Older upserts for an existing issue are ignored.
@@ -146,6 +152,37 @@ if let EnsureOutcome::Seeded { from } = &outcome {
   initialized again. Other checkouts' indexes are never touched.
   `state_dir::prune` keeps relocated state that a live process still uses
   (`StateEntry::is_in_use`), even when its worktree was removed.
+
+## Submodule discovery
+
+Hosts can opt into separate indexes for populated submodules during explicit
+initialization. `UserConfig::init_submodules` defaults to false. Discovery reads
+the Git index at each checkout, follows only unconflicted gitlinks and never
+fetches, checks out files or creates an index. A missing checkout is reported
+once, since its nested gitlinks cannot be inspected. A child with a missing
+or unreadable Git index is unavailable. Its siblings are still inspected.
+If Git assigns the requested root a different worktree, discovery returns
+an empty list.
+
+```rust
+use tokensave_core::tokensave::TokenSave;
+use tokensave_core::worktree::{self, SubmoduleState};
+
+if preferences.init_submodules {
+    for child in worktree::discover_submodules(checkout_root)? {
+        match child.state {
+            SubmoduleState::CheckedOut => {
+                TokenSave::ensure_initialized(&child.path).await?;
+            }
+            reason => eprintln!("Skipping {} ({reason:?})", child.path.display()),
+        }
+    }
+}
+```
+
+The host remains responsible for project policy and error reporting. The
+parent's scan scope and automatic project discovery do not change.
+
 ## Worktree isolation
 
 Each checkout is answered from its own index (#35, ADR 0001). Hosts resolve
@@ -191,6 +228,15 @@ in its directory walk, then checks exact Git index entries under the built-in
 source is eligible for indexing under the same rules as tracked build scripts
 and source packages. File size limits, explicit exclusions, hidden-path rules,
 and the repository’s ignore rules continue to apply.
+
+The scan enters checked-out submodules with a `.git` pointer file. For their
+files, Core reads the Git index of the submodule itself, also for nested ones.
+Files a submodule tracks under those patterns are therefore indexed with the
+parent. A submodule that is itself in such a folder, for example at
+`vendor/library`, stays out as a whole. As in Git, the parent's `.gitignore`
+does not apply to the tracked files in these folders of a submodule. An
+unreadable submodule index leaves the built-in exclusions in place for that
+submodule only.
 
 When Core reads a legacy config that starts with the generated list of defaults,
 it moves that prefix to `default_exclude`. Custom lists and any appended globs

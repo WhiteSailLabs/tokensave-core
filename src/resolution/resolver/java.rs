@@ -322,19 +322,27 @@ impl<'a> ReferenceResolver<'a> {
         let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
         let owner = self.java_call_owner(caller)?;
         let receiver = decode_method_reference(&reference.reference_name)?;
-        let (start, _) = self.java_receiver_type(owner, &receiver)?;
+        let written = spelling(&reference.reference_name);
+        let constructor = written.ends_with("::new");
+        let typed = written
+            .split("::")
+            .next()
+            .is_some_and(|qualifier| qualifier.contains('<'));
+        let (start, static_only) = match &receiver {
+            // `X::new` and `X<T>::m` name a type even where a field `X` is in scope.
+            Receiver::Type(ty) if constructor || typed => (self.java_type(owner, ty)?, true),
+            _ => self.java_receiver_type(owner, &receiver)?,
+        };
         let name = simple_ref_name(&reference.reference_name);
-        let target = if spelling(&reference.reference_name).ends_with("::new") {
+        let target = if constructor {
             self.java_constructor_reference(start)?
         } else {
             // A type qualifier can denote an unbound instance method or a
             // static method. A value qualifier binds an instance instead.
-            let mode = match receiver {
-                Receiver::Type(_)
-                | Receiver::Local {
-                    static_only: true, ..
-                } => MethodReceiver::Any,
-                _ => MethodReceiver::Instance,
+            let mode = if static_only {
+                MethodReceiver::Any
+            } else {
+                MethodReceiver::Instance
             };
             // No functional-interface argument evidence is available here.
             self.java_method_target(start, owner, name, None, mode)?
@@ -376,16 +384,33 @@ impl<'a> ReferenceResolver<'a> {
         let name = simple_ref_name(raw);
         let caller = *self.node_id_cache.get(reference.from_node_id.as_str())?;
         let owner = self.java_call_owner(caller)?;
-        let ty = match Invocation::decode(raw) {
+        let (ty, declared) = match Invocation::decode(raw) {
             Some(Invocation {
-                receiver: Receiver::Value(ty) | Receiver::Type(ty),
+                receiver: Receiver::Value(ty),
                 ..
-            }) => ty,
+            }) => (ty, true),
+            Some(Invocation {
+                receiver: Receiver::Type(ty),
+                ..
+            }) => (ty, false),
             Some(_) => return None,
             None => raw
                 .rsplit_once("::")
                 .or_else(|| raw.rsplit_once('.'))
-                .map(|(ty, _)| ty.to_string())?,
+                .map(|(ty, _)| (ty.to_string(), false))?,
+        };
+        // A field in scope obscures a Kotlin or Scala type too, even when the
+        // field's own type is not indexed. The declared type of a value is
+        // always a type.
+        let head = ty.split('.').next().unwrap_or(&ty);
+        let field = (!declared)
+            .then(|| self.java_scope_field(owner, head))
+            .flatten();
+        let (owner, ty) = match field {
+            Some(_) if ty.contains('.') => return None,
+            // The field itself can have a Kotlin or Scala type.
+            Some((node, field)) => (node, field.ty.clone()),
+            None => (owner, ty),
         };
         if self.java_type(owner, &ty).is_some() {
             return None;
@@ -483,13 +508,77 @@ impl<'a> ReferenceResolver<'a> {
     /// hierarchy and then through each enclosing type's, as a simple name is
     /// in Java. The type is resolved in the file that declares the field.
     fn java_field_type(&self, owner: &'a Node, name: &str) -> Option<&'a Node> {
+        // Only a member: `this.x` never names a statically imported field.
+        let (node, field) = self.java_owned_field(owner, self.name_cache.get(name)?)?;
+        self.java_type(node, &field.ty)
+    }
+
+    /// The field that a simple name denotes in `owner`, imported ones included.
+    fn java_scope_field(
+        &self,
+        owner: &'a Node,
+        name: &str,
+    ) -> Option<(&'a Node, &FieldDeclaration)> {
         let named = self.name_cache.get(name)?;
-        let mut scope = owner;
+        // Most receiver names are type names that match no field.
+        if !named.iter().any(|node| node.kind == NodeKind::Field) {
+            return None;
+        }
+        self.java_owned_field(owner, named)
+            .or_else(|| self.java_static_import_field(owner, named))
+    }
+
+    fn java_owned_field(
+        &self,
+        mut scope: &'a Node,
+        named: &[&'a Node],
+    ) -> Option<(&'a Node, &FieldDeclaration)> {
         for _ in 0..super::MAX_SCOPE_OWNER_DEPTH {
-            if let Some((node, field)) = self.java_member_field(scope, named) {
-                return self.java_type(node, &field.ty);
+            if let Some(found) = self.java_member_field(scope, named) {
+                return Some(found);
             }
             scope = self.java_enclosing_type(scope)?;
+        }
+        None
+    }
+
+    /// A field named by a static import: `import static p.Holder.Slot;`, or
+    /// `import static p.Holder.*;` when no single import names it.
+    fn java_static_import_field(
+        &self,
+        owner: &'a Node,
+        named: &[&'a Node],
+    ) -> Option<(&'a Node, &FieldDeclaration)> {
+        let fields = |member: &'a str| {
+            self.java
+                .imports
+                .get(owner.file_path.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|import| is_static_import(import))
+                .filter_map(|import| import.name.rsplit_once('.'))
+                .filter(move |(_, found)| *found == member)
+                .filter_map(|(holder, _)| self.java_type(owner, holder))
+                .filter_map(|holder| self.java_member_field(holder, named))
+                // A static import brings in only static, accessible fields.
+                .filter(|(node, field)| {
+                    field.is_static
+                        && !field.is_private
+                        && (field.is_public
+                            || self.java.package(&node.file_path)
+                                == self.java.package(&owner.file_path))
+                })
+        };
+        // A single import can name a method, so only a field it finds takes
+        // precedence. Two holders can inherit the same field.
+        let name = named.first()?.name.as_str();
+        for member in [name, "*"] {
+            let mut found = fields(member);
+            if let Some(first) = found.next() {
+                return found
+                    .all(|(node, _)| node.id == first.0.id)
+                    .then_some(first);
+            }
         }
         None
     }
@@ -500,8 +589,10 @@ impl<'a> ReferenceResolver<'a> {
         named: &[&'a Node],
     ) -> Option<(&'a Node, &FieldDeclaration)> {
         let mut visited = HashSet::new();
-        let mut pending = vec![scope];
-        while let Some(owner) = pending.pop() {
+        // Whether every type on the path from `scope` shares its package. A
+        // package-private field is not inherited through another package.
+        let mut pending = vec![(scope, true)];
+        while let Some((owner, same_package)) = pending.pop() {
             // A shared interface is pushed once per path to it; past the cap
             // the search gives up on deeper types.
             if visited.len() >= super::MAX_SCOPE_OWNER_DEPTH {
@@ -530,24 +621,25 @@ impl<'a> ReferenceResolver<'a> {
                 if inherited
                     && node.visibility == Visibility::Private
                     && owner.kind != NodeKind::Interface
-                    && (field.is_private
-                        || self.java.package(&owner.file_path)
-                            != self.java.package(&scope.file_path))
+                    && (field.is_private || !same_package)
                 {
                     continue;
                 }
                 return Some((node, field));
             }
             let hierarchy = self.java.hierarchy(owner)?;
-            pending.extend(
-                hierarchy
-                    .interfaces
-                    .iter()
-                    .rev()
-                    .filter_map(|name| self.java_type(owner, name)),
-            );
+            let interfaces = hierarchy
+                .interfaces
+                .iter()
+                .rev()
+                .filter_map(|name| self.java_type(owner, name));
             // The superclass is searched before the interfaces.
-            pending.extend(self.java_superclass(owner));
+            let supertypes = interfaces.chain(self.java_superclass(owner));
+            let package = self.java.package(&scope.file_path);
+            pending.extend(supertypes.map(|parent| {
+                let same = same_package && self.java.package(&parent.file_path) == package;
+                (parent, same)
+            }));
         }
         None
     }
@@ -615,18 +707,41 @@ impl<'a> ReferenceResolver<'a> {
                 return Some(node);
             }
         }
+        let imported_path = |import: &Node| {
+            if suffix.is_empty() {
+                import.name.clone()
+            } else {
+                format!("{}.{suffix}", import.name)
+            }
+        };
+        // A static import that names only indexed Java fields or methods hides
+        // no type: those are looked up on their own. One that names anything
+        // else, or nothing indexed, still blocks the fallbacks.
         let mut imports = using
             .clone()
-            .filter(|import| import.name.rsplit('.').next() == Some(head));
+            .filter(|import| import.name.rsplit('.').next() == Some(head))
+            .filter(|import| {
+                !is_static_import(import) || {
+                    let named = self.name_cache.get(head);
+                    let mut denoted = named
+                        .into_iter()
+                        .flatten()
+                        .filter(|node| matches_full(node, &import.name))
+                        .peekable();
+                    denoted.peek().is_none()
+                        || denoted.any(|node| {
+                            !matches!(
+                                node.kind,
+                                NodeKind::Field | NodeKind::Method | NodeKind::AbstractMethod
+                            )
+                        })
+                }
+            });
         if let Some(import) = imports.next() {
             if imports.next().is_some() {
                 return None;
             }
-            let path = if suffix.is_empty() {
-                import.name.clone()
-            } else {
-                format!("{}.{suffix}", import.name)
-            };
+            let path = imported_path(import);
             return unique(candidates.filter(|node| matches_full(node, &path)));
         }
         let package = self.java.package(&context.file_path);
@@ -773,12 +888,23 @@ impl<'a> ReferenceResolver<'a> {
                     ))?;
                 (declaration, *static_only)
             }
-            // An upper-case simple name can also be an inherited constant.
-            Receiver::Type(ty) => match self.java_type(owner, ty) {
-                Some(start) => (start, true),
-                None if !ty.contains('.') => (self.java_field_type(owner, ty)?, false),
-                None => return None,
-            },
+            Receiver::Type(ty) => {
+                let (head, members) = ty.split_once('.').unwrap_or((ty, ""));
+                // A field in scope obscures a type or package with the same simple
+                // name (JLS 6.4.2), so `Slot.Inner` reads field `Inner` of field `Slot`.
+                match self.java_scope_field(owner, head) {
+                    Some((node, field)) => {
+                        let mut start = self.java_type(node, &field.ty)?;
+                        for member in members.split('.').filter(|member| !member.is_empty()) {
+                            let named = self.name_cache.get(member)?;
+                            let (node, field) = self.java_member_field(start, named)?;
+                            start = self.java_type(node, &field.ty)?;
+                        }
+                        (start, false)
+                    }
+                    None => (self.java_type(owner, ty)?, true),
+                }
+            }
             Receiver::Field(field) => (self.java_field_type(owner, field)?, false),
             Receiver::Outer(qualifier) => {
                 let outer = self.java_type(owner, qualifier)?;
@@ -899,13 +1025,25 @@ impl<'a> ReferenceResolver<'a> {
 }
 
 /// A declaration between a member and the type that owns its calls: the
-/// method declaring a local or anonymous class, or an enum constant with a
-/// body.
+/// method, initializer or field declaring a local or anonymous class, or an
+/// enum constant with a body.
 fn is_java_scope_member(kind: &NodeKind) -> bool {
     matches!(
         kind,
-        NodeKind::Method | NodeKind::Constructor | NodeKind::InitBlock | NodeKind::EnumVariant
+        NodeKind::Method
+            | NodeKind::Constructor
+            | NodeKind::InitBlock
+            | NodeKind::Field
+            | NodeKind::EnumVariant
     )
+}
+
+/// Whether a Java import node is an `import static`.
+fn is_static_import(import: &Node) -> bool {
+    import
+        .signature
+        .as_deref()
+        .is_some_and(|text| text.split_whitespace().nth(1) == Some("static"))
 }
 
 fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {

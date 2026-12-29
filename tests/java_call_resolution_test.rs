@@ -1228,6 +1228,35 @@ async fn java_call_on_kotlin_receiver_resolves() {
 }
 
 #[tokio::test]
+async fn java_static_import_of_a_nested_kotlin_or_scala_type_resolves() {
+    let (_dir, ts) = index_files(&[
+        (
+            "src/lib/Outer.kt",
+            "package lib\n\nclass Outer {\n    class Worker {\n        fun run() {}\n    }\n}\n",
+        ),
+        (
+            "src/sc/Holder.scala",
+            "package sc\n\nclass Holder {\n  class Task {\n    def go(): Unit = {}\n  }\n}\n",
+        ),
+        (
+            "src/client/Client.java",
+            "package client;\nimport static lib.Outer.Worker;\nimport static sc.Holder.Task;\n\
+             class Client {\n\
+                 void kotlin(Worker worker) { worker.run(); }\n\
+                 void scala(Task task) { task.go(); }\n\
+             }\n",
+        ),
+    ])
+    .await;
+    let nodes = ts.get_all_nodes().await.expect("get nodes");
+    for (target, caller) in [("run", "::Client::kotlin"), ("go", "::Client::scala")] {
+        let target = nodes.iter().find(|n| n.name == target).expect("target");
+        let caller = find_method(&nodes, caller).qualified_name.clone();
+        assert_eq!(caller_qualified_names(&ts, target).await, vec![caller]);
+    }
+}
+
+#[tokio::test]
 async fn java_external_receiver_does_not_bind_to_kotlin_type_in_another_package() {
     let (_dir, ts) = index_files(&[
         (

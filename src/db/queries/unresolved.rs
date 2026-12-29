@@ -83,8 +83,8 @@ impl Database {
             return Ok(());
         }
 
-        self.conn()
-            .execute("BEGIN", ())
+        let tx = self
+            .begin_write()
             .await
             .map_err(|e| TokenSaveError::Database {
                 message: format!("failed to begin: {e}"),
@@ -117,13 +117,10 @@ impl Database {
             stmt.reset();
         }
 
-        self.conn()
-            .execute("COMMIT", ())
-            .await
-            .map_err(|e| TokenSaveError::Database {
-                message: format!("failed to commit: {e}"),
-                operation: "insert_unresolved_refs".to_string(),
-            })?;
+        tx.commit().await.map_err(|e| TokenSaveError::Database {
+            message: format!("failed to commit: {e}"),
+            operation: "insert_unresolved_refs".to_string(),
+        })?;
         Ok(())
     }
 
@@ -187,6 +184,20 @@ impl Database {
         after_id: i64,
         limit: usize,
     ) -> Result<Vec<(i64, UnresolvedRef)>> {
+        let mut page = self.get_raw_unresolved_refs_after(after_id, limit).await?;
+        for (_, reference) in &mut page {
+            remove_call_evidence(reference);
+        }
+        Ok(page)
+    }
+
+    /// [`Self::get_unresolved_refs_after`] with the evidence that the
+    /// resolver reads from the names of C++ and Python references.
+    pub(crate) async fn get_raw_unresolved_refs_after(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, UnresolvedRef)>> {
         let mut rows = self
             .conn()
             .query(
@@ -238,6 +249,19 @@ impl Database {
         &self,
         source_ids: &[String],
     ) -> Result<Vec<UnresolvedRef>> {
+        let mut references = self.get_raw_unresolved_refs_for_sources(source_ids).await?;
+        for reference in &mut references {
+            remove_call_evidence(reference);
+        }
+        Ok(references)
+    }
+
+    /// [`Self::get_unresolved_refs_for_sources`] with the evidence that shows
+    /// which Python references go through an import.
+    pub(crate) async fn get_raw_unresolved_refs_for_sources(
+        &self,
+        source_ids: &[String],
+    ) -> Result<Vec<UnresolvedRef>> {
         let mut out = Vec::new();
         for chunk in source_ids.chunks(500) {
             let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
@@ -261,7 +285,7 @@ impl Database {
             out.extend(
                 collect_rows(
                     &mut rows,
-                    row_to_unresolved_ref,
+                    row_to_raw_unresolved_ref,
                     "get_unresolved_refs_for_sources",
                 )
                 .await?,
@@ -279,6 +303,19 @@ impl Database {
     /// the site together, as the `GDScript` path already did (#597). Bounded by
     /// the number of sites handed to it.
     pub async fn get_unresolved_refs_at_sites(
+        &self,
+        sites: &[(String, u32)],
+    ) -> Result<Vec<UnresolvedRef>> {
+        let mut references = self.get_raw_unresolved_refs_at_sites(sites).await?;
+        for reference in &mut references {
+            remove_call_evidence(reference);
+        }
+        Ok(references)
+    }
+
+    /// [`Self::get_unresolved_refs_at_sites`] with the evidence that the
+    /// resolver reads from the names of C++ and Python references.
+    pub(crate) async fn get_raw_unresolved_refs_at_sites(
         &self,
         sites: &[(String, u32)],
     ) -> Result<Vec<UnresolvedRef>> {
@@ -300,7 +337,7 @@ impl Database {
             out.extend(
                 collect_rows(
                     &mut rows,
-                    row_to_unresolved_ref,
+                    row_to_raw_unresolved_ref,
                     "get_unresolved_refs_at_sites",
                 )
                 .await?,
@@ -419,6 +456,9 @@ impl Database {
         for item in &mut out {
             let raw = &mut item.reference.reference_name;
             let spelling = crate::extraction::java_calls::spelling(raw);
+            let spelling = crate::extraction::python_imports::spelling(spelling);
+            let spelling = crate::extraction::cpp_overloads::spelling(spelling);
+            let spelling = crate::extraction::rust_calls::spelling(spelling);
             if spelling.len() != raw.len() {
                 *raw = spelling.to_string();
             }

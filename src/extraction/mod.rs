@@ -2,19 +2,23 @@
 mod astro_extractor;
 pub mod c_api_macro;
 mod c_extractor;
+mod c_parse_text;
 mod cpp_extractor;
+pub(crate) mod cpp_overloads;
 mod csharp_extractor;
 mod csharp_overloads;
 mod go_extractor;
 mod java_extractor;
 mod kotlin_extractor;
 mod python_extractor;
+pub(crate) mod python_imports;
+pub(crate) mod rust_calls;
 mod rust_extractor;
 mod scala_extractor;
 mod svelte_extractor;
 pub(crate) mod swift_constants;
 mod swift_extractor;
-mod typescript_extractor;
+pub(crate) mod typescript_extractor;
 mod vue_extractor;
 pub(crate) mod winforms;
 
@@ -154,6 +158,7 @@ pub use scala_extractor::ScalaExtractor;
 pub use svelte_extractor::SvelteExtractor;
 pub use swift_extractor::SwiftExtractor;
 pub use typescript_extractor::TypeScriptExtractor;
+pub(crate) use vue_extractor::is_vue_option_member;
 pub use vue_extractor::VueExtractor;
 
 // Medium

@@ -9,6 +9,7 @@ fn checked_out_branches(root: &Path) -> Option<HashSet<String>> {
     // Ask Git: linked worktrees, packed refs and reftable do not share a
     // loose-ref filesystem layout. Include locked and prunable worktrees.
     let output = std::process::Command::new("git")
+        .stdin(std::process::Stdio::null())
         .args(["worktree", "list", "--porcelain", "-z"])
         .current_dir(root)
         .output()

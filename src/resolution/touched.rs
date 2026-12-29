@@ -29,6 +29,7 @@
 
 use std::collections::HashSet;
 
+use super::touched_python::TouchedPython;
 use crate::types::{Node, NodeKind, UnresolvedRef};
 
 /// The identity of one reference, for scoping the ambiguity replacement to the
@@ -119,8 +120,13 @@ pub fn index_keys(node: &TouchedNode, out: &mut HashSet<String>) {
 pub struct TouchedSet {
     files: HashSet<String>,
     names: HashSet<String>,
+    /// Names introduced by `use ... as name` in the touched nodes.
+    import_aliases: HashSet<String>,
     csharp_changed: bool,
     java_changed: bool,
+    python: TouchedPython,
+    /// Barrel files that transitively re-export any file touched this sync.
+    js_reexporters: HashSet<String>,
 }
 
 impl TouchedSet {
@@ -144,10 +150,35 @@ impl TouchedSet {
         self.java_changed |= old != new;
     }
 
+    /// Records the import surface of a Python file before and after this sync
+    /// (see [`super::import_surface`]).
+    pub(crate) fn touch_python_surface(&mut self, path: &str, old: &[String], new: &[String]) {
+        self.python.touch_surface(path, old, new);
+    }
+
+    /// Completes the set once every node of this sync is recorded. `nodes` are
+    /// all nodes of the graph.
+    pub(crate) fn follow_python_imports(&mut self, nodes: &[Node]) {
+        self.python.follow(nodes, &self.names);
+    }
+
+    /// Extends the touched set with JavaScript barrel files that transitively
+    /// re-export any file touched in this sync (#135).
+    pub(crate) fn follow_js_reexports(
+        &mut self,
+        resolver: &super::resolver::ReferenceResolver<'_>,
+    ) {
+        self.js_reexporters = resolver.affected_js_reexporters(&self.names, &self.files);
+    }
+
     /// Records nodes that were inserted or deleted this sync.
     pub fn touch_nodes<'n>(&mut self, nodes: impl IntoIterator<Item = &'n TouchedNode>) {
         for node in nodes {
             index_keys(node, &mut self.names);
+            if node.kind == NodeKind::Use {
+                let aliases = super::resolver::import_aliases(&node.name);
+                self.import_aliases.extend(aliases.map(str::to_string));
+            }
         }
     }
 
@@ -164,16 +195,22 @@ impl TouchedSet {
     /// Dotted XAML bindings may also depend on types that do not appear in
     /// the binding spelling. Re-attempt these when C# files change.
     ///
+    /// A Rust call such as `Type::method` is matched differently when `Type`
+    /// is an alias, so it is re-attempted when that name or an import alias of
+    /// that name was added or removed (#136).
+    ///
     /// A relative JS/TS import (`./hash.js`) resolves to a `File` node, whose
     /// name is its path, so it is re-attempted when any file it may name was
-    /// added or removed (#647).
+    /// added or removed (#647). A JavaScript base class from such an import
+    /// depends on that file in the same way (#135).
     pub fn needs_resolve(&self, file_path: &str, reference_name: &str) -> bool {
         self.files.contains(file_path)
             // A superclass, return type or field type can change in a file
             // that contributes neither the receiver name nor the final method.
             || (self.java_changed && super::resolver::lang_from_path(file_path) == "java")
             || self.names.contains(reference_name)
-            || self.names.contains(super::simple_ref_name(reference_name))
+            || self.names.contains(super::target_ref_name(reference_name))
+            || self.python.needs_resolve(reference_name, &self.names)
             || (self.csharp_changed
                 && super::resolver::xaml_reference_name(file_path, reference_name)
                     .and_then(|name| name.split_once("::"))
@@ -188,13 +225,18 @@ impl TouchedSet {
                     let (seg, _) = super::resolver::split_swift_call_selector(seg);
                     self.names.contains(seg.trim_end_matches("()"))
                 }))
+            || (super::resolver::lang_from_path(file_path) == "rust"
+                && super::resolver::path_type(reference_name).is_some_and(|name| {
+                    self.names.contains(name) || self.import_aliases.contains(name)
+                }))
             || super::relative_module_candidates(
                 file_path,
-                super::js_specifier::augmentation_target(reference_name)
-                    .map_or(reference_name, |(module, _)| module),
+                super::js_specifier::referenced_module(reference_name).unwrap_or(reference_name),
             )
                 .iter()
-                .any(|candidate| self.names.contains(candidate))
+                .any(|candidate| {
+                    self.names.contains(candidate) || self.js_reexporters.contains(candidate)
+                })
     }
 
     /// The files whose references were re-extracted this sync.

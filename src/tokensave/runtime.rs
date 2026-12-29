@@ -114,12 +114,28 @@ impl BranchRuntime {
             warning: None,
         };
         let root = initial.project_root();
-        if branch_meta::load_branch_meta(&get_tokensave_dir(root)).is_none() {
+        let previous = lease.current.as_deref().unwrap_or(initial);
+        // An index that began on a detached HEAD has no metadata yet, but its
+        // project does use branches, so it follows the checkout too (#57).
+        let dir = get_tokensave_dir(root);
+        let meta = branch_meta::load_branch_meta(&dir);
+        let branch = branch::current_branch(root);
+        // Another process can name, track or re-create the index while this
+        // handle stays open, which moves the same checkout to another database.
+        let moved = match (&meta, branch.as_deref()) {
+            (None, _) => previous.serving_branch().is_some(),
+            (Some(meta), None) => previous.serving_branch() != Some(&meta.default_branch),
+            (Some(meta), Some(name)) => {
+                previous.serving_branch() != Some(name)
+                    && (previous.serving_branch().is_none()
+                        || branch::resolve_branch_db_path(&dir, name, meta)
+                            .is_some_and(|path| path.exists()))
+            }
+        };
+        if meta.is_none() && !moved && !previous.is_unnamed_index().await {
             return Ok(lease);
         }
-        let previous = lease.current.as_deref().unwrap_or(initial);
-        let branch = branch::current_branch(root);
-        if branch.as_deref() == previous.active_branch() {
+        if branch.as_deref() == previous.active_branch() && !moved {
             if lease.current.is_some()
                 && previous.fallback_warning.is_none()
                 && current_timestamp().saturating_sub(previous.last_sync_timestamp().await) >= 30
@@ -148,7 +164,7 @@ impl BranchRuntime {
         let mut outcome = RefreshOutcome::Refreshed;
         // Never synchronize an ancestor/default fallback with another branch's
         // source. Detached HEAD retains the established default-index policy.
-        if next.fallback_warning.is_none() && branch.is_some() {
+        if next.fallback_warning.is_none() && (branch.is_some() || next.is_unnamed_index().await) {
             match next.find_stale_files_bounded().await {
                 AutoSyncScope::Sync(_) => {
                     outcome = next.sync_branch_context_bounded(self.lock_wait).await?;
@@ -690,6 +706,108 @@ mod tests {
         assert_eq!(lease.graph().unwrap().active_branch(), Some("large-change"));
     }
 
+    /// The one-time extraction of C files (#134) is left to the next full sync.
+    #[tokio::test]
+    async fn unchanged_c_files_do_not_count_toward_the_limit() {
+        let files = ["one.c", "three.c", "two.c"];
+        assert_refresh_waits(
+            "c_extraction_revision",
+            files,
+            "int f(int a) { return a; }\n",
+            &files,
+        )
+        .await;
+    }
+
+    /// The same holds for Python files (#131).
+    #[tokio::test]
+    async fn unchanged_python_files_do_not_count_toward_the_limit() {
+        let files = ["one.py", "three.py", "two.py"];
+        assert_refresh_waits("python_import_revision", files, "def f(a): ...\n", &files).await;
+    }
+
+    /// The same holds for Rust files (#130).
+    #[tokio::test]
+    async fn unchanged_rust_files_do_not_count_toward_the_limit() {
+        let files = ["one.rs", "three.rs", "two.rs"];
+        // `project` adds `base.rs` and `switch_to_feature` adds `feature.rs`.
+        let expected = ["base.rs", "feature.rs", "one.rs", "three.rs", "two.rs"];
+        assert_refresh_waits(
+            "rust_extraction_revision",
+            files,
+            "pub fn f() {}\n",
+            &expected,
+        )
+        .await;
+    }
+
+    async fn assert_refresh_waits(
+        revision: &str,
+        files: [&str; 3],
+        source: &str,
+        expected: &[&str],
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial = project(tmp.path()).await;
+        for file in files {
+            std::fs::write(tmp.path().join(file), source).unwrap();
+        }
+        git(tmp.path(), &["add", "."]);
+        git(tmp.path(), &["commit", "-m", "source files"]);
+        initial.sync().await.unwrap();
+        // An index from before the revision existed.
+        let conn = initial.db.conn();
+        let age = "DELETE FROM metadata WHERE key = ?1";
+        conn.execute(age, [revision]).await.unwrap();
+        let mut config = load_config(tmp.path()).unwrap();
+        config.max_auto_sync_files = 1;
+        save_config(tmp.path(), &config).unwrap();
+
+        switch_to_feature(tmp.path());
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(lease.is_switched());
+        drop(lease);
+
+        let feature = open_isolated(tmp.path()).await;
+        assert_eq!(feature.active_branch(), Some("feature"));
+        let mut refreshed = feature.sync().await.unwrap().modified_paths;
+        refreshed.sort();
+        assert_eq!(refreshed, expected);
+    }
+
+    /// The same holds for JavaScript files (#135).
+    #[tokio::test]
+    async fn unchanged_javascript_files_do_not_count_toward_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let initial = project(tmp.path()).await;
+        for file in ["one.js", "two.mjs", "three.vue"] {
+            std::fs::write(tmp.path().join(file), "class A {}\n").unwrap();
+        }
+        git(tmp.path(), &["add", "."]);
+        git(tmp.path(), &["commit", "-m", "javascript files"]);
+        initial.sync().await.unwrap();
+        // An index from before the revision existed.
+        let conn = initial.db.conn();
+        let age = "DELETE FROM metadata WHERE key = 'js_extraction_revision'";
+        conn.execute(age, ()).await.unwrap();
+        let mut config = load_config(tmp.path()).unwrap();
+        config.max_auto_sync_files = 1;
+        save_config(tmp.path(), &config).unwrap();
+
+        switch_to_feature(tmp.path());
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(lease.is_switched());
+        drop(lease);
+
+        let feature = open_isolated(tmp.path()).await;
+        assert_eq!(feature.active_branch(), Some("feature"));
+        let mut refreshed = feature.sync().await.unwrap().modified_paths;
+        refreshed.sort();
+        assert_eq!(refreshed, ["one.js", "three.vue", "two.mjs"]);
+    }
+
     #[tokio::test]
     async fn a_switched_context_past_the_limit_is_served_with_a_warning() {
         let tmp = tempfile::tempdir().unwrap();
@@ -750,6 +868,147 @@ mod tests {
         git(tmp.path(), &["checkout", "-b", "legacy"]);
         let runtime = BranchRuntime::isolated();
         assert!(!runtime.lease(&legacy).await.unwrap().is_switched());
+    }
+
+    async fn has(graph: &TokenSave, name: &str) -> bool {
+        let nodes = graph.get_all_nodes().await.unwrap();
+        nodes.iter().any(|n| n.name == name)
+    }
+
+    #[tokio::test]
+    async fn a_lease_follows_an_index_that_another_process_moved() {
+        let commit = |root: &Path, name: &str| {
+            std::fs::write(
+                root.join(format!("{name}.rs")),
+                format!("pub fn {name}() {{}}\n"),
+            )
+            .unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-m", name]);
+        };
+
+        // Another process re-creates the index on a detached commit.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        drop(project(root).await);
+        let default = branch::current_branch(root).unwrap();
+        git(root, &["checkout", "-b", "feature"]);
+        commit(root, "on_feature");
+        let session = open_isolated(root).await;
+        session.sync().await.unwrap();
+        assert_eq!(session.serving_branch(), Some("feature"));
+        git(root, &["checkout", "--detach", &default]);
+        commit(root, "pinned_only");
+        let other = TokenSave::init(root).await.unwrap();
+        other.index_all().await.unwrap();
+        drop(other);
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&session).await.unwrap();
+        assert!(has(lease.graph().unwrap(), "pinned_only").await);
+        drop(lease);
+        drop((runtime, session));
+
+        // Another process names the index and tracks the session's branch.
+        git(root, &["checkout", "feature"]);
+        let session = open_isolated(root).await;
+        session.sync().await.unwrap();
+        assert_eq!(session.serving_branch(), None);
+        git(root, &["checkout", &default]);
+        open_isolated(root).await.sync().await.unwrap();
+        git(root, &["checkout", "feature"]);
+        open_isolated(root).await.sync().await.unwrap();
+        let runtime = BranchRuntime::isolated();
+        let lease = runtime.lease(&session).await.unwrap();
+        assert_eq!(lease.graph().unwrap().serving_branch(), Some("feature"));
+        assert!(has(lease.graph().unwrap(), "on_feature").await);
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_index_follows_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        drop(project(root).await);
+        let default = branch::current_branch(root).unwrap();
+        git(root, &["checkout", "--detach"]);
+        std::fs::write(root.join("pinned.rs"), "pub fn pinned_only() {}\n").unwrap();
+        git(root, &["add", "pinned.rs"]);
+        git(root, &["commit", "-m", "pinned"]);
+        let pinned = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let pinned = String::from_utf8(pinned.stdout).unwrap();
+        let initial = TokenSave::init(root).await.unwrap();
+        initial.index_all().await.unwrap();
+        assert!(initial.is_unnamed_index().await);
+
+        let runtime = BranchRuntime::isolated();
+        let has_pinned = |graph: Vec<Node>| graph.iter().any(|n| n.name == "pinned_only");
+        git(root, &["checkout", "-b", "other", &default]);
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(!has_pinned(
+            lease.graph().unwrap().get_all_nodes().await.unwrap()
+        ));
+        drop(lease);
+        git(root, &["checkout", pinned.trim()]);
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(has_pinned(
+            lease.graph().unwrap().get_all_nodes().await.unwrap()
+        ));
+        drop(lease);
+        git(root, &["checkout", &default]);
+        let lease = runtime.lease(&initial).await.unwrap();
+        assert!(!has_pinned(
+            lease.graph().unwrap().get_all_nodes().await.unwrap()
+        ));
+        assert!(branch_meta::load_branch_meta(&get_tokensave_dir(root)).is_some());
+    }
+
+    /// The one-time extractions of C++ (#133) and Java files are left to the
+    /// next full sync.
+    #[tokio::test]
+    async fn one_time_extractions_do_not_count_toward_the_limit() {
+        for (files, source, revision) in [
+            (
+                ["one.cpp", "three.cpp", "two.cpp"],
+                "int f(int a) { return a; }\n",
+                "cpp_extraction_revision",
+            ),
+            (
+                ["One.java", "Three.java", "Two.java"],
+                "class A { int f(int a) { return a; } }\n",
+                "java_call_evidence_v3",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let initial = project(tmp.path()).await;
+            for file in files {
+                std::fs::write(tmp.path().join(file), source).unwrap();
+            }
+            git(tmp.path(), &["add", "."]);
+            git(tmp.path(), &["commit", "-m", "files"]);
+            initial.sync().await.unwrap();
+            // An index from before the revision existed.
+            let conn = initial.db.conn();
+            let age = "DELETE FROM metadata WHERE key = ?1";
+            conn.execute(age, [revision]).await.unwrap();
+            let mut config = load_config(tmp.path()).unwrap();
+            config.max_auto_sync_files = 1;
+            save_config(tmp.path(), &config).unwrap();
+
+            switch_to_feature(tmp.path());
+            let runtime = BranchRuntime::isolated();
+            let lease = runtime.lease(&initial).await.unwrap();
+            assert!(lease.is_switched(), "{revision}");
+            drop(lease);
+
+            let feature = open_isolated(tmp.path()).await;
+            assert_eq!(feature.active_branch(), Some("feature"));
+            let mut refreshed = feature.sync().await.unwrap().modified_paths;
+            refreshed.sort();
+            assert_eq!(refreshed, files, "{revision}");
+        }
     }
 }
 

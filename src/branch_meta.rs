@@ -156,6 +156,15 @@ pub fn load_branch_meta(tokensave_dir: &Path) -> Option<BranchMeta> {
     }
 }
 
+/// Removes the branch metadata, which puts the project in single-index mode.
+/// Metadata that does not exist is not an error.
+pub fn remove_branch_meta(tokensave_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(tokensave_dir.join(BRANCH_META_FILENAME)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Saves branch metadata to `.tokensave/branch-meta.json`.
 ///
 /// The write is atomic: the JSON is written to a temporary file in the same

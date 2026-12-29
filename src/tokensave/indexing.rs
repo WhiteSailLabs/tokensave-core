@@ -1,17 +1,44 @@
 //! Full and incremental indexing.
 use super::query::resolve_symbol_for_edit;
+use super::tracked_files::is_git_tracked_file;
+use super::tracked_files::list_git_tracked_files;
 use super::*;
 use crate::debug_log::{event, Level};
 use crate::profile::{IndexPhase, ResolvePhase, SyncPhase};
+use crate::resolution::RustCrates;
 
 const RAILS_ROUTE_REFERENCES_METADATA: &str = "rails_route_references_v3";
 const RESOLUTION_PENDING_METADATA: &str = "resolution_pending";
 
 const RUBY_SINGLETON_KIND_METADATA: &str = "ruby_singleton_method_kind_v1";
+const CPP_EXTRACTION_METADATA: &str = "cpp_extraction_revision";
+// Re-extract C++ files for the names of functions defined outside their class
+// and for the argument counts of calls to overloads (#133).
+const CPP_EXTRACTION_REVISION: &str = "1";
 const JAVA_CALL_EVIDENCE_METADATA: &str = "java_call_evidence_v3";
+/// Fingerprint of the Rust packages that the references were resolved with.
+const RUST_CRATES_METADATA: &str = "rust_crates";
 // Refresh existing Java rows so bare calls carry overload evidence.
 // Re-extract Java files to mark lambda calls as deferred and record method references as uses.
-const JAVA_CALL_EVIDENCE_REVISION: &str = "5";
+const JAVA_CALL_EVIDENCE_REVISION: &str = "6";
+const C_EXTRACTION_METADATA: &str = "c_extraction_revision";
+// Re-extract C files for the functions that a parse error hid (#134).
+const C_EXTRACTION_REVISION: &str = "1";
+const PYTHON_IMPORT_METADATA: &str = "python_import_revision";
+// Re-extract Python files for the imports that references go through (#131).
+const PYTHON_IMPORT_REVISION: &str = "1";
+const JS_EXTRACTION_METADATA: &str = "js_extraction_revision";
+// Re-extract JavaScript files for their base classes (#135).
+const JS_EXTRACTION_REVISION: &str = "1";
+const RUST_EXTRACTION_METADATA: &str = "rust_extraction_revision";
+// Re-extract Rust and Rattle files to drop false associated type edges (#147)
+// and to tell macros, conditions and method calls from other calls (#159).
+const RUST_EXTRACTION_REVISION: &str = "3";
+
+/// From this number of extracted files, a sync empties the reverse-dispatch
+/// caller map first instead of updating it with every deleted call. Below it,
+/// the map stays usable for queries during the sync.
+const BULK_EXTRACTION_FILES: usize = 100;
 
 fn append_missing_site_refs(refs: &mut Vec<UnresolvedRef>, members: Vec<UnresolvedRef>) {
     fn key(reference: &UnresolvedRef) -> (&str, u32, &str, EdgeKind) {
@@ -62,6 +89,12 @@ fn is_reopening_source(path: &str) -> bool {
             .iter()
             .any(|e| ext.eq_ignore_ascii_case(e))
     })
+}
+
+fn is_python_source(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext == "py")
 }
 
 /// A `.h` header, which may hold C, C++ or Objective-C.
@@ -248,6 +281,32 @@ fn report_skipped_extensions<V: Fn(&str)>(skipped: &[(String, usize)], on_verbos
             "…and {rest} more extension(s) skipped (no registered extractor)"
         ));
     }
+}
+
+/// Notes in `partly_indexed` what an extractor could not read in a file that it
+/// otherwise extracted.
+fn note_partly_indexed(
+    path: &str,
+    result: &ExtractionResult,
+    partly_indexed: &mut Vec<(String, String)>,
+) {
+    if !result.errors.is_empty() {
+        partly_indexed.push((path.to_string(), result.errors.join("; ")));
+    }
+}
+
+/// Logs how many files a run indexed only in part. The debug log holds no
+/// paths, so the files themselves are only in the returned result.
+fn log_partly_indexed(partly_indexed: &[(String, String)]) {
+    if partly_indexed.is_empty() {
+        return;
+    }
+    event(
+        Level::Warn,
+        "index",
+        "partly_indexed",
+        || serde_json::json!({ "files": partly_indexed.len() }),
+    );
 }
 
 /// Is `target` the project root itself, or one of the root's ancestors?
@@ -650,6 +709,9 @@ struct StreamedResolution {
     attempted_refs: Vec<AmbiguityRefKey>,
 }
 
+/// Set to `1` while the index holds a detached checkout that no branch names.
+pub(super) const UNNAMED_CHECKOUT_METADATA: &str = "unnamed_checkout";
+
 impl TokenSave {
     /// Builds `Doc` nodes and `Documents` edges for companion documentation.
     ///
@@ -847,11 +909,13 @@ impl TokenSave {
         let mut all_unresolved = Vec::new();
         let mut file_records = Vec::new();
         let mut body_documents = Vec::new();
+        let mut partly_indexed = Vec::new();
         let mut total_nodes = 0;
 
         let extraction_count = extractions.len();
         for (idx, (file_path, result, hash, size, mtime)) in extractions.into_iter().enumerate() {
             on_file(idx + 1, total, &file_path);
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
             total_nodes += result.nodes.len();
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
                 body_documents.extend(build_executable_body_documents(
@@ -877,6 +941,7 @@ impl TokenSave {
         }
 
         extract_span.finish();
+        log_partly_indexed(&partly_indexed);
         on_verbose(&format!(
             "extracted {} nodes, {} edges from {} files in {:.1}s",
             total_nodes,
@@ -924,13 +989,15 @@ impl TokenSave {
         // inside it.
         crate::cancel::check("index")?;
         let mut ambiguities = Vec::new();
+        let rust_crates = self.load_rust_crates(&all_nodes);
+        let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
         if !all_unresolved.is_empty() {
             let mut pass_span = crate::profile::span(ResolvePhase::PassFullIndex);
             // #253: `from_nodes` borrows from `all_nodes` rather than
             // cloning it into its caches; the remaining peak here is
             // `all_nodes` itself (#306).
             let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
-            let resolver = ReferenceResolver::from_nodes(&all_nodes);
+            let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
             caches_span.add_rows(all_nodes.len() as u64, 0);
             caches_span.finish();
             crate::memstats::record("index:resolve:build_caches");
@@ -1086,6 +1153,9 @@ impl TokenSave {
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
                 .await?;
         }
+        self.db
+            .set_metadata(CPP_EXTRACTION_METADATA, CPP_EXTRACTION_REVISION)
+            .await?;
         // A full index leaves no rows without call evidence, even for the
         // files it skipped.
         if self.registry.extractor_for_language("java").is_some() {
@@ -1093,12 +1163,31 @@ impl TokenSave {
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
                 .await?;
         }
+        self.db
+            .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
+            .await?;
+        self.db
+            .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
+            .await?;
+        self.db
+            .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
+            .await?;
+        self.db
+            .set_metadata(RUST_EXTRACTION_METADATA, RUST_EXTRACTION_REVISION)
+            .await?;
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
         self.db
+            .set_metadata(RUST_CRATES_METADATA, &rust_crates_fingerprint)
+            .await?;
+        self.name_unnamed_index().await?;
+        self.db
             .set_metadata(RESOLUTION_PENDING_METADATA, "0")
+            .await?;
+        self.db
+            .set_metadata(crate::db::migrations::REBUILD_PENDING_METADATA, "0")
             .await?;
         commit_span.finish();
         if let Some(elapsed_us) = run_span.end(true) {
@@ -1110,6 +1199,7 @@ impl TokenSave {
             edge_count: total_edges,
             duration_ms,
             skipped_extensions,
+            partly_indexed,
         };
         debug_assert!(
             result.node_count >= result.file_count || result.file_count == 0,
@@ -1150,8 +1240,9 @@ impl TokenSave {
     }
 
     /// Records whether re-extracting (or removing, with no `new_nodes`) a Java
-    /// file changed the declarations Java call resolution reads. Must run
-    /// before the file's stored nodes are deleted.
+    /// file changed the declarations Java call resolution reads, or a Python
+    /// file the imports that others go through. Must run before the file's
+    /// stored nodes are deleted.
     async fn touch_java_surface(
         &self,
         touched: &mut TouchedSet,
@@ -1161,6 +1252,15 @@ impl TokenSave {
         if crate::extraction::java_calls::is_java_path(path) {
             let old = self.db.java_surface_by_file(path).await?;
             touched.touch_java_surface(&old, &crate::extraction::java_calls::surface(new_nodes));
+        }
+        if is_python_source(path) {
+            let old = self.db.python_import_surface_by_file(path).await?;
+            let imports = new_nodes
+                .iter()
+                .filter(|node| node.kind == NodeKind::Use)
+                .filter_map(|node| node.signature.as_deref());
+            let new = crate::resolution::import_surface(!new_nodes.is_empty(), imports);
+            touched.touch_python_surface(path, &old, &new);
         }
         Ok(())
     }
@@ -1284,7 +1384,7 @@ impl TokenSave {
             let mut fetch_span = crate::profile::span(ResolvePhase::RefFetch);
             let page = self
                 .db
-                .get_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
+                .get_raw_unresolved_refs_after(cursor, Self::RESOLVE_BATCH)
                 .await?;
             fetch_span.add_rows(page.len() as u64, 0);
             fetch_span.finish();
@@ -1334,7 +1434,7 @@ impl TokenSave {
                     .collect();
                 sites.sort_unstable();
                 sites.dedup();
-                let members = self.db.get_unresolved_refs_at_sites(&sites).await?;
+                let members = self.db.get_raw_unresolved_refs_at_sites(&sites).await?;
                 append_missing_site_refs(&mut refs, members);
             }
             if let Some(mut span) = filter_span.take() {
@@ -1469,6 +1569,21 @@ impl TokenSave {
             .await?
             .as_deref()
             == Some("1"))
+    }
+
+    fn load_rust_crates(&self, nodes: &[Node]) -> RustCrates {
+        let files = nodes.iter().filter(|node| node.kind == NodeKind::File);
+        RustCrates::load(
+            &self.project_root,
+            files.map(|node| node.file_path.as_str()),
+        )
+    }
+
+    /// Whether the references in the index were resolved with other Rust
+    /// packages or dependencies, or before they were taken into account.
+    async fn rust_crates_changed(&self, rust_crates: &RustCrates) -> Result<bool> {
+        let stored = self.db.get_metadata(RUST_CRATES_METADATA).await?;
+        Ok(stored.unwrap_or_default() != rust_crates.fingerprint())
     }
 
     /// Re-propagate build-variant call edges without a whole-graph load (#481).
@@ -1740,7 +1855,9 @@ impl TokenSave {
         // Which files and names this sync touched, so resolution can skip the
         // references it provably cannot have changed (#484). The deleted half
         // has to be read before `delete_nodes_by_file` removes the rows.
+        let mut partly_indexed = Vec::new();
         for (file_path, result, hash, size, mtime) in sync_extractions {
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
             touched.touch_file(&file_path);
             let old_nodes = self.db.touched_nodes_by_file(&file_path).await?;
             ruby_changed |= template_changes_reopenings(&file_path, &old_nodes, &result.nodes);
@@ -1749,7 +1866,7 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
-            self.db.delete_nodes_by_file(&file_path).await?;
+            self.db.delete_nodes_except_bodies(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
                 body_documents.extend(build_executable_body_documents(
@@ -1775,8 +1892,10 @@ impl TokenSave {
                 kind: FileKind::Code,
             });
         }
+        log_partly_indexed(&partly_indexed);
+        let extracted: Vec<&str> = file_records.iter().map(|file| file.path.as_str()).collect();
         self.db
-            .insert_executable_body_documents(&body_documents)
+            .replace_executable_body_documents(&extracted, &body_documents)
             .await?;
 
         // Phase 2: insert all queued edges now that every node is present.
@@ -1807,17 +1926,28 @@ impl TokenSave {
             let all_nodes = self.db.get_all_nodes_for_resolution().await?;
             crate::memstats::set_graph_nodes(all_nodes.len() as u64);
             crate::memstats::record("sync:resolve:load_nodes");
-            let resolver = ReferenceResolver::from_nodes(&all_nodes);
+            let rust_crates = self.load_rust_crates(&all_nodes);
+            let rust_crates_changed = self.rust_crates_changed(&rust_crates).await?;
+            let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
+            touched.follow_python_imports(&all_nodes);
+            let resolver = ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+            touched.follow_js_reexports(&resolver);
             crate::memstats::record("sync:resolve:build_caches");
             // Paged rather than materialised (#482), and narrowed to the
             // references this sync could have changed (#484).
-            let incremental = !retry_resolution && incremental_resolution_enabled();
+            let incremental =
+                !retry_resolution && !rust_crates_changed && incremental_resolution_enabled();
             let resolution = self
                 .resolve_all_streamed(&resolver, &touched, incremental)
                 .await?;
             crate::memstats::record("sync:resolve:refs");
             if !incremental || resolution.attempted > 0 {
                 self.persist_sync_resolution(&resolver, &resolution, incremental)
+                    .await?;
+            }
+            if rust_crates_changed {
+                self.db
+                    .set_metadata(RUST_CRATES_METADATA, &rust_crates_fingerprint)
                     .await?;
             }
         }
@@ -1952,7 +2082,7 @@ impl TokenSave {
         self.ensure_current_checkout()?;
         self.validate_manifest()?;
         let dispatch_revision = self.dispatch_revision();
-        let retry_resolution = self.resolution_pending().await?;
+        let resolution_pending = self.resolution_pending().await?;
         write_dirty_sentinel(&self.project_root, &self.dirty_database_name());
         let start = Instant::now();
         // Profiling (#754): see `index_all_with_progress_verbose`.
@@ -2004,6 +2134,11 @@ impl TokenSave {
 
         crate::cancel::check("sync")?;
 
+        let rust_crates = RustCrates::load(project_root, current_files.iter().map(String::as_str));
+        let rust_crates_fingerprint = rust_crates.fingerprint().to_string();
+        // Changed dependencies can change the target of any Rust reference.
+        let retry_resolution = resolution_pending || self.rust_crates_changed(&rust_crates).await?;
+
         // Load all DB file records into a map for O(1) lookups
         let dispatch_changed = self.dispatch_changed().await?;
         let db_files = self.db.get_all_files().await?;
@@ -2021,7 +2156,24 @@ impl TokenSave {
                 .get_metadata(RAILS_ROUTE_REFERENCES_METADATA)
                 .await?
                 .is_none();
-        let backfill_java = self.registry.extractor_for_language("java").is_some()
+        // The automatic sync after a branch switch has a limit of files, which
+        // unchanged ones must not use up. The next full sync refreshes them.
+        let backfill_cpp = !branch_transition
+            && self
+                .db
+                .get_metadata(CPP_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(CPP_EXTRACTION_REVISION);
+        let legacy_cpp = |path: &str| {
+            backfill_cpp
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+                && self.may_be_cpp(path)
+        };
+        let backfill_java = !branch_transition
+            && self.registry.extractor_for_language("java").is_some()
             && self
                 .db
                 .get_metadata(JAVA_CALL_EVIDENCE_METADATA)
@@ -2034,6 +2186,64 @@ impl TokenSave {
                 && db_map
                     .get(path)
                     .is_some_and(|record| record.kind == FileKind::Code)
+        };
+        let backfill_c = !branch_transition
+            && self
+                .db
+                .get_metadata(C_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(C_EXTRACTION_REVISION);
+        let legacy_c = |path: &str| {
+            backfill_c
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| extractor.language_name() == "C")
+        };
+        // The same applies to Python files.
+        let backfill_python = !branch_transition
+            && self
+                .db
+                .get_metadata(PYTHON_IMPORT_METADATA)
+                .await?
+                .as_deref()
+                != Some(PYTHON_IMPORT_REVISION);
+        let legacy_python = |path: &str| {
+            backfill_python
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| extractor.language_name() == "Python")
+        };
+        // The same applies to JavaScript files.
+        let backfill_js = !branch_transition
+            && self
+                .db
+                .get_metadata(JS_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(JS_EXTRACTION_REVISION);
+        let legacy_js = |path: &str| {
+            backfill_js
+                && crate::extraction::typescript_extractor::may_hold_javascript(path)
+                && db_map
+                    .get(path)
+                    .is_some_and(|record| record.kind == FileKind::Code)
+        };
+        let backfill_rust = !branch_transition
+            && self
+                .db
+                .get_metadata(RUST_EXTRACTION_METADATA)
+                .await?
+                .as_deref()
+                != Some(RUST_EXTRACTION_REVISION);
+        let legacy_rust = |path: &str| {
+            backfill_rust
+                && self
+                    .registry
+                    .extractor_for_file(path)
+                    .is_some_and(|extractor| matches!(extractor.language_name(), "Rust" | "Rattle"))
         };
 
         let detection_fingerprint = format!(
@@ -2073,8 +2283,13 @@ impl TokenSave {
                 None => new_files.push(path.clone()),
                 Some(record) => {
                     if dispatch_changed
+                        || legacy_cpp(path)
                         || branch_transition
                         || legacy_java(path)
+                        || legacy_c(path)
+                        || legacy_python(path)
+                        || legacy_js(path)
+                        || legacy_rust(path)
                         || (detection_changed && detection_can_change(path))
                         || record.modified_at != *mtime
                         || record.size != *size
@@ -2146,9 +2361,14 @@ impl TokenSave {
             if let Some(new_hash) = hash_map.get(path) {
                 if let Some(record) = db_map.get(path) {
                     if !dispatch_changed
+                        && !legacy_cpp(path)
                         && record.content_hash == *new_hash
                         && !(detection_changed && detection_can_change(path))
                         && !legacy_java(path)
+                        && !legacy_c(path)
+                        && !legacy_python(path)
+                        && !legacy_js(path)
+                        && !legacy_rust(path)
                     {
                         // mtime changed but content identical (e.g. touch) —
                         // update stored mtime so we skip it next time
@@ -2273,7 +2493,7 @@ impl TokenSave {
 
         let mark_resolution_pending =
             !removed.is_empty() || !stale.is_empty() || !new_files.is_empty() || retry_resolution;
-        if mark_resolution_pending && !retry_resolution {
+        if mark_resolution_pending && !resolution_pending {
             self.db
                 .set_metadata(RESOLUTION_PENDING_METADATA, "1")
                 .await?;
@@ -2350,7 +2570,11 @@ impl TokenSave {
         let mut total_edges = 0usize;
         let mut queued_edges: Vec<Edge> = Vec::new();
         let mut file_records = Vec::with_capacity(total);
+        let mut partly_indexed = Vec::new();
         let mut body_documents = Vec::new();
+        if total >= BULK_EXTRACTION_FILES {
+            self.db.clear_trait_dispatch_callers().await?;
+        }
         for (idx, (file_path, result, hash, size, mtime)) in
             sync_extractions.into_iter().enumerate()
         {
@@ -2360,6 +2584,7 @@ impl TokenSave {
             // because on a large tree this loop is minutes of work.
             crate::cancel::check_partial("sync")?;
             on_progress(idx + 1, total, &file_path);
+            note_partly_indexed(&file_path, &result, &mut partly_indexed);
 
             total_nodes += result.nodes.len();
             total_edges += result.edges.len();
@@ -2372,7 +2597,7 @@ impl TokenSave {
             touched.touch_nodes(&node_touch_records(&result.nodes));
             self.touch_java_surface(&mut touched, &file_path, &result.nodes)
                 .await?;
-            self.db.delete_nodes_by_file(&file_path).await?;
+            self.db.delete_nodes_except_bodies(&file_path).await?;
             self.db.insert_nodes(&result.nodes).await?;
             if let Ok(source) = sync::read_source_file(&project_root.join(&file_path)) {
                 body_documents.extend(build_executable_body_documents(
@@ -2398,8 +2623,10 @@ impl TokenSave {
                 kind: FileKind::Code,
             });
         }
+        log_partly_indexed(&partly_indexed);
+        let extracted: Vec<&str> = file_records.iter().map(|file| file.path.as_str()).collect();
         self.db
-            .insert_executable_body_documents(&body_documents)
+            .replace_executable_body_documents(&extracted, &body_documents)
             .await?;
 
         // Phase 2: insert all queued edges now that every node is present.
@@ -2454,8 +2681,11 @@ impl TokenSave {
                 load_span.finish();
                 crate::memstats::set_graph_nodes(all_nodes.len() as u64);
                 crate::memstats::record("sync:resolve:load_nodes");
+                touched.follow_python_imports(&all_nodes);
                 let mut caches_span = crate::profile::span(ResolvePhase::BuildCaches);
-                let resolver = ReferenceResolver::from_nodes(&all_nodes);
+                let resolver =
+                    ReferenceResolver::from_nodes(&all_nodes).with_rust_crates(rust_crates);
+                touched.follow_js_reexports(&resolver);
                 caches_span.add_rows(all_nodes.len() as u64, 0);
                 caches_span.finish();
                 crate::memstats::record("sync:resolve:build_caches");
@@ -2520,6 +2750,11 @@ impl TokenSave {
                 .set_metadata(RAILS_ROUTE_REFERENCES_METADATA, "1")
                 .await?;
         }
+        if backfill_cpp {
+            self.db
+                .set_metadata(CPP_EXTRACTION_METADATA, CPP_EXTRACTION_REVISION)
+                .await?;
+        }
         // Likewise for the Java backfill: a skipped file keeps its old rows,
         // which resolve through the evidence-free path.
         if backfill_java {
@@ -2527,10 +2762,34 @@ impl TokenSave {
                 .set_metadata(JAVA_CALL_EVIDENCE_METADATA, JAVA_CALL_EVIDENCE_REVISION)
                 .await?;
         }
+        if backfill_c {
+            self.db
+                .set_metadata(C_EXTRACTION_METADATA, C_EXTRACTION_REVISION)
+                .await?;
+        }
+        if backfill_python {
+            self.db
+                .set_metadata(PYTHON_IMPORT_METADATA, PYTHON_IMPORT_REVISION)
+                .await?;
+        }
+        if backfill_js {
+            self.db
+                .set_metadata(JS_EXTRACTION_METADATA, JS_EXTRACTION_REVISION)
+                .await?;
+        }
+        if backfill_rust {
+            self.db
+                .set_metadata(RUST_EXTRACTION_METADATA, RUST_EXTRACTION_REVISION)
+                .await?;
+        }
 
         self.db
             .set_metadata("language_dispatch_revision", &dispatch_revision)
             .await?;
+        self.db
+            .set_metadata(RUST_CRATES_METADATA, &rust_crates_fingerprint)
+            .await?;
+        self.name_unnamed_index().await?;
         if mark_resolution_pending {
             self.db
                 .set_metadata(RESOLUTION_PENDING_METADATA, "0")
@@ -2557,7 +2816,19 @@ impl TokenSave {
             skipped_paths: skipped,
             removed_paths: removed,
             skipped_extensions,
+            partly_indexed,
         })
+    }
+
+    /// Whether the C++ extractor may read `path`: a C++, CUDA or Metal file, a
+    /// `.h` header, whose text decides its language, or a file that the
+    /// project manifest assigns to one of them.
+    fn may_be_cpp(&self, path: &str) -> bool {
+        let is_cpp = |language: &str| matches!(language, "C++" | "CUDA" | "Metal");
+        let extension = std::path::Path::new(path).extension();
+        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("h"))
+            || crate::project_manifest::resolve_extractor(&self.registry, &self.project_root, path)
+                .is_some_and(|extractor| is_cpp(extractor.language_name()))
     }
 
     /// Revision of project-local extractor dispatch, scoped to this handle's database.
@@ -2607,6 +2878,35 @@ impl TokenSave {
     /// Compatibility entry point for the former build-output exclusion warning.
     pub fn warn_tracked_ambiguous_excludes(&self) -> Option<String> {
         None
+    }
+
+    /// Whether the index began on a detached HEAD and no branch names it yet.
+    pub(super) async fn is_unnamed_index(&self) -> bool {
+        let unnamed = self.db.get_metadata(UNNAMED_CHECKOUT_METADATA).await;
+        matches!(unnamed, Ok(Some(value)) if value == "1")
+    }
+
+    /// Records the default branch for an index that began on a detached HEAD,
+    /// once a complete pass has indexed that branch. Tracking other branches
+    /// needs a named default to copy from.
+    ///
+    /// Reads the current checkout, not the one this handle was opened on: an
+    /// unnamed index follows the checkout, also through a handle kept open.
+    async fn name_unnamed_index(&self) -> Result<()> {
+        if !self.is_unnamed_index().await {
+            return Ok(());
+        }
+        let Some(active) = crate::branch::current_branch(&self.project_root) else {
+            return Ok(());
+        };
+        if crate::branch::detect_default_branch(&self.project_root).as_ref() != Some(&active) {
+            return Ok(());
+        }
+        let dir = get_tokensave_dir(&self.project_root);
+        if branch_meta::load_branch_meta(&dir).is_none() {
+            branch_meta::save_branch_meta(&dir, &branch_meta::BranchMeta::new(&active))?;
+        }
+        self.db.set_metadata(UNNAMED_CHECKOUT_METADATA, "0").await
     }
 
     /// Advances `last_synced_at` on the branch this handle serves.
@@ -2744,7 +3044,7 @@ impl TokenSave {
         if patterns.is_empty() {
             return Vec::new();
         }
-        let Some(tracked) = list_git_tracked_files(&self.project_root) else {
+        let Some(tracked) = list_git_tracked_files(&self.project_root, &self.config) else {
             return Vec::new();
         };
         let prune = ScanDirPrune::new(self);
@@ -2796,18 +3096,12 @@ impl TokenSave {
             && self.tracked_artifact_in_scope(prune, ignore, rel, path)
             && std::fs::metadata(path)
                 .is_ok_and(|metadata| metadata.len() <= self.config.max_file_size)
-            && std::process::Command::new("git")
-                .arg("-C")
-                .arg(&self.project_root)
-                .args(["--literal-pathspecs", "ls-files", "-z", "--", rel])
-                .output()
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && output
-                            .stdout
-                            .split(|byte| *byte == 0)
-                            .any(|entry| entry == rel.as_bytes())
-                })
+            && is_git_tracked_file(
+                &self.project_root,
+                &self.config,
+                rel,
+                &mut ignore.git_indexes,
+            )
     }
 
     pub(super) fn uses_tracked_artifact_policy(&self, rel: &str) -> bool {
@@ -3124,38 +3418,6 @@ impl TokenSave {
     }
 }
 
-/// Every path `git ls-files` reports for the project, as forward-slashed
-/// repository-relative strings.
-///
-/// `None` when the project is not a git repository, git is unavailable, or the
-/// command fails — every caller treats that as "cannot tell" and stays silent
-/// rather than reporting an empty answer as a complete one.
-///
-/// Note that these are *index* entries: a path here may not exist on disk
-/// (sparse checkout, a staged deletion), so callers that care check.
-pub(crate) fn list_git_tracked_files(project_root: &Path) -> Option<Vec<String>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        // -z: NUL-separated output, no C-quoting of non-ASCII paths.
-        .args(["ls-files", "-z"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
-            .collect(),
-    )
-}
-
 /// Detects git-tracked, indexable files that the hidden-directory filter
 /// skipped. Returns a formatted warning string if any exist.
 ///
@@ -3172,7 +3434,7 @@ pub fn detect_skipped_hidden_dirs(
     manifest: Option<&crate::project_manifest::CompiledManifest>,
     supported_exts: &[&str],
 ) -> Option<String> {
-    let tracked = list_git_tracked_files(project_root)?;
+    let tracked = list_git_tracked_files(project_root, config)?;
 
     let mut dir_counts: HashMap<String, usize> = HashMap::new();
     // Sibling files share the same verdict, so evaluate the globs once per
@@ -3298,7 +3560,7 @@ impl TokenSave {
         &self,
         indexed: &std::collections::HashSet<&str>,
     ) -> Option<Vec<String>> {
-        let tracked = list_git_tracked_files(&self.project_root)?;
+        let tracked = list_git_tracked_files(&self.project_root, &self.config)?;
         Some(
             tracked
                 .into_iter()
@@ -4347,7 +4609,10 @@ impl TokenSave {
         let resolved_path = abs_path.to_string_lossy().to_string();
         let display_path = rel_path.clone().unwrap_or_else(|| resolved_path.clone());
 
-        let check_output = Command::new("ast-grep").args(["--version"]).output();
+        let check_output = Command::new("ast-grep")
+            .args(["--version"])
+            .stdin(std::process::Stdio::null())
+            .output();
 
         if check_output.is_err() {
             if can_use_literal_rewrite_fallback(pattern) {
@@ -4387,6 +4652,7 @@ impl TokenSave {
         }
 
         let output = Command::new("ast-grep")
+            .stdin(std::process::Stdio::null())
             .args([
                 "run",
                 "-p",
